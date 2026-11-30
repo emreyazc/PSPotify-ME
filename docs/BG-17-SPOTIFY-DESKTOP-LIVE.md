@@ -1,8 +1,13 @@
 # BG-17 — Spotify Desktop -> Windows WASAPI -> PSP GAME audio
 
-**Status:** source code delivered on \`feature/background-audio-prx\`; Windows
-and PSP runtime testing is pending. BG-16B shared PCM ring already passed
-the hardware bridge test with continuous music. **GAME PRX is unchanged.**
+**Status (30 Nov 2026): BG-17 LIVE AUDIO HARDWARE SUCCESS.** The user
+confirmed hearing real Spotify Desktop playback through the PSP while
+running the GAME-mode workflow. The BG-17 USER PRX compiled successfully;
+Windows dependencies installed, UDP packet self-test PASS and 6/6 unit
+tests PASS. BG-16B GAME PRX remains unchanged. Sender/receiver diagnostics,
+end-to-end latency, game fluidity and long-session stability have not yet
+been separately documented; do not infer those details from the audible
+playback result.
 
 This is a way to hear **real Spotify Desktop playback** during a PSP game,
 not a Spotify DRM bypass or a standalone PSP Spotify decoder. The PC must
@@ -157,3 +162,24 @@ The native PSP-only Spotify decoder/session integration remains a
 separate engineering task. Reusing the standalone EBOOT's Media Engine
 decoder inside an arbitrary running game is unsafe without substantial
 isolation work. BG-17 explicitly avoids touching the Media Engine.
+
+
+## Hardware validation (30 Nov 2026)
+
+After compiling BG-17's USER PRX on Windows, the user completed the
+Windows-side setup (NumPy 2.5.5, SoundCard 0.4.6), packet framing self-test
+PASS, and six unit tests PASS. The Windows audio capture device chosen was
+`A27 (NVIDIA High Definition Audio)`, default Windows output. The setup
+used the PSP's previously observed LAN address `192.168.1.6` and the
+manual SELECT+START+SQUARE network launch while a game was running.
+
+**Direct user observation:** \"Geldi Psp den ses çavuş başarılıyız\" —
+the live Spotify audio **was audible through the PSP**. This confirms the
+first end-to-end real Spotify Desktop -> Windows capture -> LAN -> USER PRX
+-> shared PCM ring -> GAME audio path under the reported setup.
+
+Not yet verified in this session: whether all game control/input remains
+fully responsive over long periods, network loss recovery and resulting
+WAV fallback, latency metrics, sustained streaming stability, and full
+PSP-only (no PC) Spotify playback. No claim of native Spotify decoding in
+GAME mode. Keep the sender running for the stream; Ctrl+C ends it.
