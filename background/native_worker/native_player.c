@@ -38,13 +38,16 @@ static char vorbis_arena[BG19_DECODE_MEMORY] __attribute__((aligned(64)));
 static int16_t pcm_frame[BG19_MAX_PCM_FRAME * 2u] __attribute__((aligned(64)));
 static BgStreamRing *native_ring;
 static volatile int *native_stop;
+static void (*native_log)(const char *);
 static int native_direction;
 static int native_paused;
 
-void bg_native_player_bind(BgStreamRing *ring, volatile int *stopping)
+void bg_native_player_bind(BgStreamRing *ring, volatile int *stopping,
+                           void (*log_line)(const char *))
 {
     native_ring = ring;
     native_stop = stopping;
+    native_log = log_line;
     native_direction = 0;
     native_paused = 0;
 }
@@ -111,7 +114,11 @@ static int output_pcm(player_control *control, float **samples,
         }
         /* Enable PSP menu remote commands only after actual native PCM
          * has reached the shared audio ring. */
-        native_ring->control_active = 1;
+        if (!native_ring->control_active) {
+            native_ring->control_active = 1;
+            if (native_log)
+                native_log("BG19: first native Spotify PCM frames delivered to GAME ring");
+        }
         written += (int)n;
     }
     return 0;
