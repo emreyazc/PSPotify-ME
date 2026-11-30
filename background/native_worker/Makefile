@@ -14,11 +14,15 @@ PSP_FW_VERSION = 500
 CFLAGS = -Os -G0 -Wall -Wextra -std=c99 -DPSPOTIFY_BG_NATIVE \
          -I../../.deps/bearssl/inc -I../../.deps/stb -I../../spotify
 LDFLAGS = -nostartfiles
+# Do not explicitly repeat PSP firmware stub libraries: PSPSDK
+# build.mak appends display/ctrl/net/apctl, and psp-gcc's lib spec
+# appends utility/rtc/inet/resolver/pspsdk/user. Linking those
+# explicitly before the C runtime split .sceStub.text/.sceNid tables
+# (psp-fixup-imports: "stubs out of order"), producing unsafe PRXs.
+# Place source/real runtime libraries first; only extra PSP imports here.
 LIBS = -Ldeps/build -lbg19_bearssl -lbg19_stb \
-       -lpspnet_apctl -lpspnet_inet -lpspnet_resolver -lpspnet \
-       -lpspwlan -lpsputility -lpsprtc -lpsppower \
-       -lpspuser -lpspdebug -lpspdisplay -lpspge -lpspctrl \
-       -lpspsdk -lcglue -lc -lm
+       -lm -lc -lcglue \
+       -lpspwlan -lpsppower
 
 PSPSDK := $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
