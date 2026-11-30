@@ -297,3 +297,30 @@ cd D:\Projects\PSPotify-ME
 The rollback script verifies the unmodified BG-18 GAME PRX and restores
 the original USER PRX and previous flag file states. BG-18 gameplay audio
 and Windows bridge remain the known-good fallback.
+
+## Hardware check 1 — PSP 0x800200D9 (USER memory block)
+
+Real PSP status.log shows SELECT+START+SQUARE was recognized and the
+PCM ring was allocated. Each subsequent sceKernelLoadModule returned
+0x800200D9 (SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED). The native USER
+PRX therefore did not start; older net-worker.log lines are not BG-19.
+
+The EBOOT API allocated a 1 MiB static response workspace inside the
+native PRX. BG-19 now conditionally uses 128 KiB (896 KiB saved), and
+reduces its Liked Songs page request (20 tracks, rather than 300).
+Standalone PSPotify EBOOT retains its 1 MiB buffer and original limits.
+Responses larger than the native buffer fail closed.
+
+The BG-19 build script now prints psp-size text/data/BSS after the
+successful firmware import validation. On successful PRX load, the
+native worker will log both remaining USER RAM and its largest block.
+These checks do NOT prove the smaller PRX will load in every game.
+
+Build new source (do not reuse the failed PRX):
+
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_native.ps1
+
+Review the psp-size memory figures before safe USER-only installation
+with .\tools\install_bg19_native.ps1. If 0x800200D9 persists,
+measure live GAME USER memory rather than changing network/auth code.
