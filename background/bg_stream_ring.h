@@ -45,4 +45,15 @@ void bg_stream_ring_end(BgStreamRing *ring);
 /* True only if producer ended and all buffered audio has been drained. */
 int bg_stream_ring_finished(const BgStreamRing *ring);
 
+/* A typed, copied sceKernelStartModule argument; not a raw kernel pointer.
+ * The ring allocation itself must reside in the PSP USER partition.
+ * A module that receives it must validate address, size and header. */
+#define BG_STREAM_LAUNCH_MAGIC 0x42534C31u /* 'BSL1' */
+typedef struct BgStreamLaunch {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t ring_addr;
+    uint32_t ring_bytes;
+} BgStreamLaunch;
+
 #endif
