@@ -1,4 +1,4 @@
-/* BG-15: explicitly armed HTTP reachability probe from a manual-only
+/* BG-15A: explicitly armed DNS-free HTTP reachability probe from a manual-only
  * user-mode network worker. No Spotify credentials, TLS or GAME hooks.
  */
 #include <pspkernel.h>
@@ -20,9 +20,9 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define LOG_PATH "ms0:/seplugins/pspotify_bg/net-worker.log"
 #define ENABLE_PATH "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
 #define HTTP_PROBE_PATH "ms0:/seplugins/pspotify_bg/http-probe.txt"
-#define HTTP_HOST "example.com"
-#define HTTP_DNS_TIMEOUT 2
-#define HTTP_SOCKET_TIMEOUT_SECONDS 3
+#define HTTP_HOST "one.one.one.one"
+#define HTTP_IPV4 0x01010101u /* 1.1.1.1, Cloudflare-owned public endpoint */
+#define HTTP_SOCKET_TIMEOUT_US 3000000u
 #define PROFILE_TIMEOUT_STEPS 150
 #define WAIT_STEP_US 100000
 #define NET_PREFLIGHT_LIFETIME_US 45000000u
@@ -190,7 +190,8 @@ static int connect_saved_profile(void)
 
 /* One tiny, opt-in, unencrypted HTTP/1.0 diagnostic.
  * No streaming, no redirects, no payload persistence, no user secrets.
- * DNS and socket waits are deliberately bounded. */
+ * Socket send/receive waits are bounded; TCP connect may still block
+ * on hardware. The 45s worker lifetime is not an interrupt watchdog. */
 static void http_reachability_probe(void)
 {
     if (!flag_on(HTTP_PROBE_PATH)) {
@@ -202,28 +203,10 @@ static void http_reachability_probe(void)
         return;
     }
 
-    log_text("BGHTTP: probe armed; resolving example.com");
-    int rid = -1;
-    char resolver_buffer[1024];
-    struct in_addr resolved;
-    memset(&resolved, 0, sizeof(resolved));
-    int rc = sceNetResolverCreate(&rid, resolver_buffer, sizeof(resolver_buffer));
-    if (rc < 0) {
-        log_error("BGHTTP: resolver create failed", rc);
-        return;
-    }
-    rc = sceNetResolverStartNtoA(rid, HTTP_HOST, &resolved, HTTP_DNS_TIMEOUT, 1);
-    sceNetResolverDelete(rid);
-    if (rc < 0) {
-        log_error("BGHTTP: DNS lookup failed", rc);
-        return;
-    }
-    log_text("BGHTTP: DNS resolved");
-
-    if (stop_requested || preflight_expired()) {
-        log_text("BGHTTP: skipped after DNS; lifetime exhausted");
-        return;
-    }
+    /* BG-15A deliberately bypasses the synchronous resolver: BG-15
+     * stalled inside DNS on real PSP. This only tests IP/TCP/HTTP. */
+    log_text("BGHTTP: BG-15A DNS bypass; target 1.1.1.1:80");
+    log_text("BGHTTP: DNS not tested in this run");
 
     int sock = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
@@ -231,7 +214,8 @@ static void http_reachability_probe(void)
         return;
     }
 
-    SceNetInetTimeval timeout = { HTTP_SOCKET_TIMEOUT_SECONDS, 0 };
+    /* PSP SO_*TIMEO expects a single microsecond count, not timeval. */
+    unsigned int timeout = HTTP_SOCKET_TIMEOUT_US;
     rc = sceNetInetSetsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
                              &timeout, sizeof(timeout));
     if (rc < 0) {
@@ -251,7 +235,8 @@ static void http_reachability_probe(void)
     memset(&remote, 0, sizeof(remote));
     remote.sin_family = AF_INET;
     remote.sin_port = htons(80);
-    remote.sin_addr = resolved;
+    remote.sin_addr.s_addr = htonl(HTTP_IPV4);
+    log_text("BGHTTP: TCP connect starting");
     rc = sceNetInetConnect(sock, (const struct sockaddr *)&remote, sizeof(remote));
     if (rc < 0) {
         log_error("BGHTTP: TCP connect failed errno", sceNetInetGetErrno());
@@ -267,7 +252,7 @@ static void http_reachability_probe(void)
     }
     static const char request[] =
         "GET / HTTP/1.0\r\n"
-        "Host: example.com\r\n"
+        "Host: one.one.one.one\r\n"
         "User-Agent: PSPotify-ME-Network-Probe/1.0\r\n"
         "Connection: close\r\n\r\n";
     const int req_len = (int)(sizeof(request) - 1);
