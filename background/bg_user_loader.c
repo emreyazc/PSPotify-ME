@@ -1,4 +1,4 @@
-/* BG-14H: network worker self-cleans; kernel loader never times out network PRX.
+/* BG-14I: network is manual-trigger only, never during GAME boot.
  * Loader never initializes networking itself; user worker owns resources.
  * Called only by the BG worker thread, not by display/input hooks.
  */
@@ -45,12 +45,12 @@ static int flag_on(const char *path)
     return n == 1 && ch == '1';
 }
 
-void bg_user_loader_start(void (*logline)(const char *))
+static void bg_user_loader_start_mode(void (*logline)(const char *), int explicit_network)
 {
     if (canary_uid >= 0) return;
 
     const int want_canary = flag_on(BG_LOADER_ENABLE);
-    const int want_network = flag_on(BG_NETWORK_ENABLE);
+    const int want_network = explicit_network && flag_on(BG_NETWORK_ENABLE);
     /* Never load both user-mode PRXs in the same session. */
     if (want_canary && want_network) {
         logline("BGLOAD: both canary and network requested; refusing both");
@@ -127,6 +127,27 @@ void bg_user_loader_start(void (*logline)(const char *))
         logline("BGLOAD: user-mode canary started");
         logline("BGLOAD: scheduled canary stop/unload after 8 seconds in GAME");
     }
+}
+
+/* Only canary may auto-start from GAME boot. Never start WLAN here. */
+void bg_user_loader_start(void (*logline)(const char *))
+{
+    bg_user_loader_start_mode(logline, 0);
+}
+
+/* Called only on explicit in-game controller chord, from BG audio worker.
+ * Dual opt-in files still required, so accidental combinations do nothing. */
+void bg_user_loader_start_network(void (*logline)(const char *))
+{
+    if (!flag_on(BG_NETWORK_ENABLE) || !flag_on(BG_WORKER_ENABLE)) {
+        logline("BGLOAD: manual network request denied; both flags must be 1");
+        return;
+    }
+    if (canary_uid >= 0) {
+        logline("BGLOAD: manual network request ignored; user PRX already loaded");
+        return;
+    }
+    bg_user_loader_start_mode(logline, 1);
 }
 
 void bg_user_loader_stop(void (*logline)(const char *))
