@@ -17,6 +17,10 @@
 #include "../bg_stream_ring.h"
 #include "../bg_pcm_source.h"
 #include "stream_live_udp.h"
+#ifdef PSPOTIFY_BG_NATIVE
+#include "../native_worker/native_runner.h"
+#define STREAM_NATIVE_PATH "ms0:/seplugins/pspotify_bg/native-mode.txt"
+#endif
 
 PSP_MODULE_INFO("PSPotify BG Network", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
@@ -570,6 +574,17 @@ static int network_thread(SceSize args, void *argp)
     log_text("BGNET: user-mode network companion started");
     int want_live = stream_ring && flag_on(STREAM_LIVE_PATH);
     int want_demo = stream_ring && flag_on(STREAM_DEMO_PATH);
+#ifdef PSPOTIFY_BG_NATIVE
+    int want_native = stream_ring && flag_on(STREAM_NATIVE_PATH);
+    if (flag_on(STREAM_NATIVE_PATH) && !stream_ring) {
+        log_text("BG19: native Spotify requires an attached GAME PCM ring");
+        return 0;
+    }
+    if (want_native && (want_live || want_demo)) {
+        log_text("BG19: native/live/demo modes conflict; refusing launch");
+        return 0;
+    }
+#endif
     if (!stream_ring && flag_on(STREAM_LIVE_PATH)) {
         log_text("BGSPOTIFY: LIVE requested without GAME ring; refusing start");
         return 0;
@@ -583,10 +598,24 @@ static int network_thread(SceSize args, void *argp)
         log_text("BGSTREAM: demo completed; network services not initialized");
         return 0;
     }
+#ifdef PSPOTIFY_BG_NATIVE
+    log_text(want_native ? "BG19: native PSP Spotify mode, no Windows sender"
+                         : want_live ? "BGSPOTIFY: live Spotify desktop PCM mode"
+                                     : "BGNET: autonomous 45s preflight enabled");
+#else
     log_text(want_live ? "BGSPOTIFY: live Spotify desktop PCM mode"
                        : "BGNET: autonomous 45s network preflight enabled");
+#endif
     if (initialize_network() == 0 && !stop_requested) {
         if (connect_saved_profile() == 0 && !stop_requested) {
+#ifdef PSPOTIFY_BG_NATIVE
+            if (want_native) {
+                live_connected = 1;
+                log_text("BG19: saved Wi-Fi connected; native Spotify session starting");
+                bg_native_run(stream_ring, &stop_requested, log_text, log_error);
+                live_connected = 0;
+            } else
+#endif
             if (want_live) {
                 live_connected = 1;
                 log_text("BGSPOTIFY: Wi-Fi GOT_IP; starting Spotify PCM receiver");
@@ -602,6 +631,11 @@ static int network_thread(SceSize args, void *argp)
             }
         }
     }
+#ifdef PSPOTIFY_BG_NATIVE
+    if (want_native)
+        log_text("BG19: native Spotify worker ended; owned network cleanup");
+    else
+#endif
     if (want_live)
         log_text("BGSPOTIFY: live receiver exited; releasing owned network services");
     else if (preflight_expired())
