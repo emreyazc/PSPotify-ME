@@ -29,8 +29,18 @@ if ($LASTEXITCODE -ne 0) { throw "BG-19 BearSSL/Vorbis compile failed" }
 docker run --rm -v $volume -w /workspace pspdev/pspdev:latest make -C background/native_worker clean
 if ($LASTEXITCODE -ne 0) { throw "BG-19 USER PRX clean failed" }
 
-docker run --rm -v $volume -w /workspace pspdev/pspdev:latest make -C background/native_worker -j4
-if ($LASTEXITCODE -ne 0) { throw "BG-19 USER PRX compile/link failed. DO NOT INSTALL." }
+# Record the exact PSP compiler/linker diagnostic, not just the wrapper
+# exception. Single-threaded make keeps the original first error readable.
+$log = "D:\\Projects\\PSPotify-ME\\bg19_compile.log"
+$buildOutput = @(docker run --rm -v $volume -w /workspace pspdev/pspdev:latest make -C background/native_worker -j1 2>&1)
+$buildExit = $LASTEXITCODE
+$buildLines = @($buildOutput | ForEach-Object { $_.ToString() })
+$buildLines | Set-Content -Path $log -Encoding UTF8
+$buildLines | Select-Object -Last 35 | ForEach-Object { Write-Host $_ }
+if ($buildExit -ne 0) {
+    Write-Host "BG-19 compiler/linker output saved: $log" -ForegroundColor Yellow
+    throw "BG-19 USER PRX compile/link failed (exit=$buildExit); see $log. DO NOT INSTALL."
+}
 
 $bin = "D:\Projects\PSPotify-ME\background\native_worker\pspotify_bg_net.prx"
 if (!(Test-Path $bin)) { throw "BG-19 USER PRX output not found" }
