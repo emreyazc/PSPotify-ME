@@ -15,6 +15,7 @@ from ctypes import wintypes
 
 CONTROL_HEADER = struct.Struct("!4s8sIHH")
 CONTROL_MAGIC = b"PSC1"
+HEARTBEAT_MAGIC = b"PSH1"  # key-authenticated pause/resume keepalive
 CMD_PLAY_PAUSE = 1
 CMD_NEXT = 2
 CMD_PREV = 3
