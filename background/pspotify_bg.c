@@ -455,8 +455,27 @@ static int bg_main_thread(SceSize args, void *argp)
             bg_user_loader_poll(bg_log);
         if (net_probe_enabled && !bg_pause_active())
             bg_net_probe_poll(bg_log);
+        const int paused_before = paused;
         const int command = bg_controls(&enabled,&paused,&row,&at,
                                         channel >= 0 || use_src || wav_fd >= 0);
+        /* Only while real BG-18 Spotify PCM is active do menu NEXT/PREV
+         * and PAUSE/PLAY control the Windows Spotify source. Otherwise,
+         * preserve BG-14I WAV navigation and local pause behavior.
+         * GAME makes no networking calls or synchronous waits. */
+        BgStreamRing *control_ring = bg_stream_bridge_ring();
+        int remote_command = 0;
+        if (stream_active && control_ring && control_ring->control_active &&
+            (command == 1 || command == -1 || command == 2)) {
+            uint32_t media = command == 1 ? BG_STREAM_CONTROL_NEXT :
+                             command == -1 ? BG_STREAM_CONTROL_PREV :
+                             BG_STREAM_CONTROL_PLAY_PAUSE;
+            if (bg_stream_control_request(control_ring, media))
+                bg_log("BGCTRL: media control queued for Spotify PC");
+            else
+                bg_log("BGCTRL: previous media control pending; tap ignored");
+            if (command == 2) paused = paused_before;
+            remote_command = 1;
+        }
         if (command == 4 && !bg_pause_active()) {
             bg_log("BGLOAD: manual network chord received in GAME");
             BgStreamLaunch launch;
@@ -466,7 +485,8 @@ static int bg_main_thread(SceSize args, void *argp)
                 bg_user_loader_start_network(bg_log);
         }
         bg_overlay_state(enabled,bg_volume,bg_game_audio_volume(),
-                         bg_game_audio_available(),paused,row,at);
+                         bg_game_audio_available(),paused,row,at,
+                         stream_active && control_ring && control_ring->control_active);
 
         /* With GAME suspended, keep only controls/overlay alive; never do
          * Memory Stick I/O, audio reserve/release or blocking audio output.
@@ -478,14 +498,14 @@ static int bg_main_thread(SceSize args, void *argp)
             continue;
         }
 
-        if (command == 1 || command == -1) {
+        if (!remote_command && (command == 1 || command == -1)) {
             if (wav_fd >= 0) bg_pcm_close(wav_fd);
             wav_fd = -1;
             if (bg_track_count)
                 at=(at + (command==1 ? 1 : bg_track_count-1))%bg_track_count;
             invalid = 0;
             bg_log(command==1?"BG: next track":"BG: previous track");
-        } else if (command == 2) {
+        } else if (!remote_command && command == 2) {
             bg_log(paused?"BG: paused":"BG: resumed");
         }
 
