@@ -1,0 +1,48 @@
+#ifndef PSPOTIFY_BG_STREAM_RING_H
+#define PSPOTIFY_BG_STREAM_RING_H
+
+#include <stdint.h>
+
+/* Single-producer/single-consumer PCM bridge. Both modules run on PSP's
+ * Allegrex CPU; put this object in USER partition memory before sharing its
+ * address with the companion PRX. No filesystem IO or socket calls here. */
+#define BG_STREAM_RING_MAGIC 0x42535231u /* 'BSR1' */
+#define BG_STREAM_RING_VERSION 1u
+#define BG_STREAM_RING_FRAMES 65536u
+#define BG_STREAM_RATE 44100u
+#define BG_STREAM_CHANNELS 2u
+#define BG_STREAM_BLOCK_FRAMES 1024u
+#define BG_STREAM_PREBUFFER_FRAMES 22050u
+
+/* 65,536 frames = 262,144 PCM bytes = ~1.49 seconds at 44.1 kHz stereo.
+ * A single producer changes write_pos; a single consumer changes read_pos.
+ * Head/tail use monotonically increasing uint32 counters (not ring indices). */
+typedef struct BgStreamRing {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t rate;
+    uint32_t channels;
+    volatile uint32_t read_pos;
+    volatile uint32_t write_pos;
+    volatile uint32_t eos;
+    volatile uint32_t overruns;
+    volatile uint32_t underruns;
+    int16_t samples[BG_STREAM_RING_FRAMES * BG_STREAM_CHANNELS];
+} BgStreamRing;
+
+/* Initialize only with both producer and consumer stopped. */
+void bg_stream_ring_init(BgStreamRing *ring);
+/* 1 when the object has a recognizable header, else 0. */
+int bg_stream_ring_valid(const BgStreamRing *ring);
+/* Number of playable stereo frames (0 for invalid or corrupted state). */
+uint32_t bg_stream_ring_available(const BgStreamRing *ring);
+/* Try to enqueue frames. Can return a partial count if full; never overwrites. */
+uint32_t bg_stream_ring_push(BgStreamRing *ring, const int16_t *pcm, uint32_t frames);
+/* Drain up to frames. Remaining output is silence. Returns real frame count. */
+uint32_t bg_stream_ring_pop(BgStreamRing *ring, int16_t *pcm, uint32_t frames);
+/* Producer signals that it will not add more audio. */
+void bg_stream_ring_end(BgStreamRing *ring);
+/* True only if producer ended and all buffered audio has been drained. */
+int bg_stream_ring_finished(const BgStreamRing *ring);
+
+#endif
