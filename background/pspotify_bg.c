@@ -535,17 +535,15 @@ static int bg_main_thread(SceSize args, void *argp)
                 continue;
             }
             bg_stream_ring_pop(ring, bg_out, BG_FRAMES);
-            {
-                int volume = PSP_AUDIO_VOLUME_MAX * bg_volume / 100;
-                int result = use_src ?
-                    sceAudioSRCOutputBlocking(volume, bg_out) :
-                    sceAudioOutputBlocking(channel, volume, bg_out);
-                if (result < 0) {
-                    bg_log_audio_error(result, use_src);
-                    stream_active = 0;
-                    enabled = 0;
-                    bg_write_enabled(0);
-                }
+            int volume = PSP_AUDIO_VOLUME_MAX * bg_volume / 100;
+            int result = use_src ?
+                sceAudioSRCOutputBlocking(volume, bg_out) :
+                sceAudioOutputBlocking(channel, volume, bg_out);
+            if (result < 0) {
+                bg_log_audio_error(result, use_src);
+                stream_active = 0;
+                enabled = 0;
+                bg_write_enabled(0);
             }
             continue;
         }
