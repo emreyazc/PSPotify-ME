@@ -17,7 +17,7 @@ class SpotifyLivePacketTest(unittest.TestCase):
         self.assertEqual(packet[20:], body)
 
     def test_partial_last_chunk(self):
-        packet = bridge.make_packet(self.key, 8, 1, b"\\x01\\x02\\x03\\x04")
+        packet = bridge.make_packet(self.key, 8, 1, bytes([1, 2, 3, 4]))
         self.assertEqual(len(packet), 24)
 
     def test_sequence_wrap(self):
