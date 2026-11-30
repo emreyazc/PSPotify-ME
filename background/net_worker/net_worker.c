@@ -570,6 +570,10 @@ static int network_thread(SceSize args, void *argp)
     log_text("BGNET: user-mode network companion started");
     int want_live = stream_ring && flag_on(STREAM_LIVE_PATH);
     int want_demo = stream_ring && flag_on(STREAM_DEMO_PATH);
+    if (!stream_ring && flag_on(STREAM_LIVE_PATH)) {
+        log_text("BGSPOTIFY: LIVE requested without GAME ring; refusing start");
+        return 0;
+    }
     if (want_live && want_demo) {
         log_text("BGSPOTIFY: both live/demo flags ON; refusing ambiguous source");
         return 0;
@@ -598,7 +602,9 @@ static int network_thread(SceSize args, void *argp)
             }
         }
     }
-    if (preflight_expired())
+    if (want_live)
+        log_text("BGSPOTIFY: live receiver exited; releasing owned network services");
+    else if (preflight_expired())
         log_text("BGNET: 45s lifetime reached; autonomous cleanup");
     else if (stop_requested)
         log_text("BGNET: external stop requested; cleanup");
