@@ -95,26 +95,25 @@ static void bg_user_loader_start_mode(void (*logline)(const char *), int explici
     canary_uid = uid;
     loaded_network = want_network;
     int status = -1;
-    /* BG-19 hardware diagnostics: loading a 1.1 MiB PRX now works, but
-     * sceKernelStartModule(NULL options) returns 0x80020190 NO_MEMORY.
-     * The module manager's default start-thread stack can consume 256 KiB.
-     * This module_start() only validates the copied ring descriptor and
-     * launches a separate 64 KiB network worker; it needs no such stack.
+    /* BG-19 hardware diagnostics:
+     * - default module start: 0x80020190 (NO_MEMORY)
+     * - forcing stack partition/priority/attribute in SMOption:
+     *   0x80020001 (generic kernel error)
      *
-     * Restrict the reduced start-stack option to explicitly selected
-     * native Spotify mode. The proven BG-18 LIVE/canary start behavior
-     * retains its original NULL option and is not changed. */
+     * Reduce ONLY the initial module-start stack to 32 KiB. A zeroed
+     * option preserves the module's own thread priority, attributes and
+     * partition selection; do not override them in a USER PRX.
+     * A separate BG-19 worker thread has its own independent stack.
+     *
+     * The verified BG-18 non-native paths still use NULL options. */
     SceKernelSMOption start_opt;
     SceKernelSMOption *start_opt_ptr = NULL;
     if (want_network && flag_on(BG_NATIVE_MODE)) {
         memset(&start_opt, 0, sizeof start_opt);
         start_opt.size = sizeof start_opt;
-        start_opt.mpidstack = PSP_MEMORY_PARTITION_USER;
         start_opt.stacksize = 32u * 1024u;
-        start_opt.priority = 0x32;
-        start_opt.attribute = PSP_THREAD_ATTR_USER;
         start_opt_ptr = &start_opt;
-        logline("BG19: start module with 32 KiB USER stack");
+        logline("BG19: start module 32 KiB stack only; module defaults retained");
     }
     /* Module manager copies stream arguments before returning. GAME owns
      * the USER-partition PCM buffer; never pass kernel-only pointers. */
