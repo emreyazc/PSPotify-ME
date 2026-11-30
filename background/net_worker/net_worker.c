@@ -210,7 +210,7 @@ static void log_connected_network(int profile)
     memset(&info, 0, sizeof(info));
     int rc = sceNetApctlGetInfo(PSP_NET_APCTL_INFO_SSID_LENGTH, &info);
     unsigned int ssid_length = 32;
-    if (rc == 0 && info.ssidLength <= 32)
+    if (rc == 0 && info.ssidLength > 0 && info.ssidLength <= 32)
         ssid_length = info.ssidLength;
 
     memset(&info, 0, sizeof(info));
