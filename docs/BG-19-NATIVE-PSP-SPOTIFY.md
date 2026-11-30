@@ -222,3 +222,27 @@ It is for abnormal libc abort paths **only**, not normal network teardown.
 `make -C background/native_worker -j1` with the existing Docker image;
 there is no need to fetch the same pinned dependencies again. If more
 link/import errors surface, fix those before copying anything to PSP.
+
+## Link succeeded but PSP imports were unsafe (next build correction)
+
+Observed hardware-independent BG-19 build output: `psp-gcc` linked,
+`psp-prxgen` produced a PRX, and the script printed success, **but**
+`psp-fixup-imports` emitted three `could not fixup imports, stubs out
+of order` warnings. **This is NOT an accepted or deployable build.**
+
+Cause under investigation: duplicate PSP stub library linkage in the
+native worker Makefile. PSPSDK's `build.mak` appends several firmware
+stub libraries, while psp-gcc's `*lib` spec appends additional ones;
+relisting them in `LIBS` can split an import library's records.
+
+Build changes: `background/native_worker/Makefile` now links the pinned
+BearSSL/stb and C runtime first and only the extra explicit PSP imports
+`-lpspwlan -lpsppower`; `tools/build_bg19_native.ps1` rejects
+`stubs out of order` even when link exit status is 0. It also runs
+`py scripts/verify_bg19_imports.py` on the produced ELF to reject
+non-contiguous NID/stub ranges.
+
+**Next acceptance gate:** re-run the clean BG-19 native build and
+confirm (a) both link and PRX generation complete, (b) zero import
+order warnings, and (c) `BG-19 imports PASS` from structural verifier.
+Still no PSP copy before these checks and runtime safety review.
