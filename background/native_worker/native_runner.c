@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define BG19_CONFIG_DIR "ms0:/PSP/GAME/PSPOTIFY"
 #define BG19_TRACK_FILE "ms0:/seplugins/pspotify_bg/native-tracks.txt"
@@ -104,6 +105,16 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         bg_stream_ring_end(ring);
         return;
     }
+
+    /* The EBOOT has its own libc heap; a dynamically loaded USER PRX
+     * may not. Check basic allocator readiness before BearSSL needs it. */
+    void *heap_probe = malloc(65536u);
+    if (!heap_probe) {
+        log_text("BG19: USER PRX allocator not ready; aborting before Spotify TLS");
+        bg_stream_ring_end(ring);
+        return;
+    }
+    free(heap_probe);
 
     if (http_init() < 0) {
         log_text("BG19: TLS/HTTP init failed");
