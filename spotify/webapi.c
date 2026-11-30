@@ -16,9 +16,17 @@
 #define SPOTIFY_CLIENT_VERSION "1.2.52.442"
 #define SPCLIENT "https://spclient.wg.spotify.com"
 
-/* Large enough for a 500-track playlist or a 120-track metadata batch
- * (each TRACK_V4 record is a few KB: album, covers, files, restrictions). */
-static uint8_t resp_buf[1024 * 1024];
+/* The EBOOT needs 1 MiB for bulk playlists and extended metadata.
+ * BG-19 is a GAME-resident USER PRX: only a short Liked Songs page and
+ * single-track auth/CDN metadata are requested there. Do NOT reserve the
+ * EBOOT's whole 1 MiB response workspace inside an already-running GAME.
+ * Overflow is checked by request_all() and fails closed with -20. */
+#ifdef PSPOTIFY_BG_NATIVE
+#define SPOTIFY_WEBAPI_RESPONSE_BYTES (128u * 1024u)
+#else
+#define SPOTIFY_WEBAPI_RESPONSE_BYTES (1024u * 1024u)
+#endif
+static uint8_t resp_buf[SPOTIFY_WEBAPI_RESPONSE_BYTES];
 static char headers[1536];
 
 const char *spotify_format_name(int format)
@@ -841,7 +849,13 @@ static int sp_liked_unlocked(const char *client_token, const char *access_token,
         bw_put_string(&w, 1, username);
         bw_put_string(&w, 2, "collection");
         if (token[0]) bw_put_string(&w, 3, token);
+#ifdef PSPOTIFY_BG_NATIVE
+        /* Native worker only requests <=20 liked songs; avoid fetching
+         * 300 entries into its intentionally smaller response buffer. */
+        bw_put_varint_field(&w, 4, max < 32 ? (unsigned)max : 32u);
+#else
         bw_put_varint_field(&w, 4, 300);
+#endif
         size_t len = 0;
         int status = request_all("POST", SPCLIENT "/collection/v2/paging", headers,
                                  body, w.len, &len);
