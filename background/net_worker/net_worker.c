@@ -266,10 +266,10 @@ static void http_reachability_probe(void)
         return;
     }
     static const char request[] =
-        "GET / HTTP/1.0\\r\\n"
-        "Host: example.com\\r\\n"
-        "User-Agent: PSPotify-ME-Network-Probe/1.0\\r\\n"
-        "Connection: close\\r\\n\\r\\n";
+        "GET / HTTP/1.0\r\n"
+        "Host: example.com\r\n"
+        "User-Agent: PSPotify-ME-Network-Probe/1.0\r\n"
+        "Connection: close\r\n\r\n";
     const int req_len = (int)(sizeof(request) - 1);
     int sent = 0;
     while (sent < req_len && !stop_requested && !preflight_expired()) {
@@ -294,7 +294,7 @@ static void http_reachability_probe(void)
         sceNetInetClose(sock);
         return;
     }
-    reply[received] = '\\0';
+    reply[received] = '\0';
     /* Only status-line code is logged, never server response body. */
     if (received >= 12 && !memcmp(reply, "HTTP/1.", 7) &&
         reply[8] == ' ' && reply[9] >= '1' && reply[9] <= '5' &&
