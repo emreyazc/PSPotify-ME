@@ -198,3 +198,27 @@ Use the updated `tools/build_bg19_native.ps1` (commit `3b258cd`): it runs
 **on Windows**, then invokes CMake and make with separate Docker calls.
 The earlier combined `sh -ec` command in this document is superseded.
 Do not print a success banner unless the final make and PRX file checks pass.
+
+
+## Linker fix: newlib `_exit` (BG-19)
+
+The first successful source compilation reached PSPDEV linker, but
+`libc.a(libc_a-abort.o)` reported:
+
+```
+undefined reference to `_exit'
+```
+
+This corresponds to an existing reported PSPSDK PRX / newlib issue.
+For this dynamically loaded **USER** network PRX, we intentionally do
+**not** solve it by linking arbitrary kernel exports or by calling
+`sceKernelExitGame`, because either approach could destabilize the
+running game. BG-19 adds `background/native_worker/native_exit.c` with
+a module-local newlib `_exit` fallback using
+`sceKernelExitDeleteThread(status)`, and links `native_exit.o`.
+It is for abnormal libc abort paths **only**, not normal network teardown.
+
+**Build verification pending:** after `git pull`, rerun only
+`make -C background/native_worker -j1` with the existing Docker image;
+there is no need to fetch the same pinned dependencies again. If more
+link/import errors surface, fix those before copying anything to PSP.
