@@ -53,6 +53,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "BG-19 firmware import table verification failed. DO NOT INSTALL."
 }
 
+# These ELF section sizes help diagnose 0x800200D9 (not enough free
+# contiguous USER memory). psp-size is static evidence, not a hardware test.
+Write-Host "BG-19 native USER PRX memory sections (text/data/BSS):" -ForegroundColor Cyan
+docker run --rm -v $volume -w /workspace pspdev/pspdev:latest psp-size background/native_worker/pspotify_bg_net.elf
+if ($LASTEXITCODE -ne 0) { throw "BG-19 ELF memory size inspection failed" }
+
 $bin = "D:\Projects\PSPotify-ME\background\native_worker\pspotify_bg_net.prx"
 if (!(Test-Path $bin)) { throw "BG-19 USER PRX output not found" }
 Write-Host "BG-19 Native USER PRX built: $bin" -ForegroundColor Green
