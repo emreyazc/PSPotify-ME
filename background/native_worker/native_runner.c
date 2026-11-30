@@ -97,10 +97,14 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         return;
     }
 
-    /* Avoid taking the GAME's last contiguous memory block. A small
-     * remaining heap would cause allocations to fail in BearSSL/player. */
-    if (sceKernelTotalFreeMemSize() < BG19_MIN_MEMORY ||
-        sceKernelMaxFreeMemSize() < (1024u * 1024u)) {
+    /* Log how much USER memory remains *after* the native PRX has
+     * loaded. This differentiates loader failure from the later safety
+     * guard and avoids speculative increases to GAME memory pressure. */
+    const unsigned int free_bytes = (unsigned int)sceKernelTotalFreeMemSize();
+    const unsigned int max_block = (unsigned int)sceKernelMaxFreeMemSize();
+    log_code("BG19: free USER memory bytes after load", (int)free_bytes);
+    log_code("BG19: largest free USER block bytes", (int)max_block);
+    if (free_bytes < BG19_MIN_MEMORY || max_block < (1024u * 1024u)) {
         log_text("BG19: insufficient free USER RAM; leaving GAME untouched");
         bg_stream_ring_end(ring);
         return;
