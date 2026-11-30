@@ -147,6 +147,11 @@ module/import/heap behavior requiring fixes before deployment.
       Select-String 'BGSTREAM:|BGCTRL:|audio output failed' |
       Select-Object -Last 25
     \`\`\`
+    Native success markers in `net-worker.log`:
+    `BG19: Spotify session authenticated on PSP (no PC)` and
+    `BG19: first native Spotify PCM frames delivered to GAME ring`.
+    If heap allocation fails before networking, expect
+    `BG19: USER PRX allocator not ready` and automatic WAV fallback.
 11. If any trouble occurs, restore the saved BG-18 USER PRX and set
     \`native-mode.txt=0\`, \`stream-live.txt=1\` before retesting BG-18
     live PC audio in a fresh GAME session.
