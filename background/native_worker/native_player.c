@@ -109,6 +109,9 @@ static int output_pcm(player_control *control, float **samples,
             sceKernelDelayThread(BG19_SLEEP_US);
             continue;
         }
+        /* Enable PSP menu remote commands only after actual native PCM
+         * has reached the shared audio ring. */
+        native_ring->control_active = 1;
         written += (int)n;
     }
     return 0;
