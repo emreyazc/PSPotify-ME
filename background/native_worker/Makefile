@@ -4,7 +4,7 @@
 TARGET = pspotify_bg_net
 VPATH = .:../net_worker:..:../../spotify
 OBJS = net_worker.o stream_live_udp.o bg_stream_ring.o bg_pcm_source.o \
-       native_runner.o native_player.o native_memory.o \
+       native_runner.o native_player.o native_memory.o native_exit.o \
        shannon.o sha1.o dh.o handshake.o config.o login.o audiokey.o \
        http.o log.o tls.o webapi.o audiodecrypt.o session.o
 BUILD_PRX = 1
