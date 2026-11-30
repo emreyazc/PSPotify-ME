@@ -14,11 +14,16 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import select
 import secrets
 import socket
 import struct
 import sys
 import time
+
+from spotify_remote_controls import (
+    NAMES, parse_control, send_windows_media_key,
+)
 
 RATE = 44100
 CHANNELS = 2
@@ -121,11 +126,13 @@ def main() -> int:
     print("Start playback in Spotify Desktop, then start the PSP in-game stream.")
     print("NOTE: Any other audio on this Windows output is also transmitted.")
     print("Ctrl+C stops the sender; the PSP falls back to its WAV playlist.")
+    print("BG-18 controls: PSP NEXT/PREV/PAUSE buttons drive Windows media keys.")
     address = (str(target_ip), PORT)
 
     sequence = secrets.randbits(32)
     packets_sent = 0
     last_status = time.monotonic()
+    previous_control_sequence = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # SoundCard/WASAPI records float PCM and resamples to 44100 Hz if
@@ -159,6 +166,30 @@ def main() -> int:
                     sock.sendto(packet, address)
                     sequence = (sequence + 1) & 0xFFFFFFFF
                     packets_sent += 1
+                # The existing audio sender socket has an ephemeral local port.
+                # USER PRX replies to this exact socket after authenticating
+                # audio, so no extra listener port or firewall rule is needed.
+                # Zero-timeout polling never stalls WASAPI audio capture.
+                for _ in range(12):
+                    if not select.select([sock], [], [], 0)[0]:
+                        break
+                    control_packet, origin = sock.recvfrom(128)
+                    accepted = parse_control(
+                        control_packet, key, origin[0], str(target_ip),
+                        previous_control_sequence,
+                    )
+                    if accepted is None:
+                        continue
+                    cmd_seq, cmd = accepted
+                    # Mark this authenticated command handled even if Windows
+                    # rejects SendInput; never execute a retransmission twice.
+                    previous_control_sequence = cmd_seq
+                    try:
+                        send_windows_media_key(cmd)
+                        print(f"BG-18 media control from PSP: {NAMES[cmd]}", flush=True)
+                    except OSError as exc:
+                        print(f"BG-18 media key failed: {exc}", file=sys.stderr)
+
                 now = time.monotonic()
                 if now - last_status >= 5.0:
                     print(f"Live streaming; UDP packets sent: {packets_sent}", flush=True)
