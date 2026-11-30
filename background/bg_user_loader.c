@@ -13,6 +13,7 @@
 #define BG_NETWORK_ENABLE "ms0:/seplugins/pspotify_bg/net-loader.txt"
 #define BG_WORKER_ENABLE "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
 #define BG_LOADER_ENABLE "ms0:/seplugins/pspotify_bg/user-loader.txt"
+#define BG_NATIVE_MODE "ms0:/seplugins/pspotify_bg/native-mode.txt"
 static SceUID canary_uid = -1;
 static int canary_started;
 static unsigned canary_started_us;
@@ -94,11 +95,33 @@ static void bg_user_loader_start_mode(void (*logline)(const char *), int explici
     canary_uid = uid;
     loaded_network = want_network;
     int status = -1;
+    /* BG-19 hardware diagnostics: loading a 1.1 MiB PRX now works, but
+     * sceKernelStartModule(NULL options) returns 0x80020190 NO_MEMORY.
+     * The module manager's default start-thread stack can consume 256 KiB.
+     * This module_start() only validates the copied ring descriptor and
+     * launches a separate 64 KiB network worker; it needs no such stack.
+     *
+     * Restrict the reduced start-stack option to explicitly selected
+     * native Spotify mode. The proven BG-18 LIVE/canary start behavior
+     * retains its original NULL option and is not changed. */
+    SceKernelSMOption start_opt;
+    SceKernelSMOption *start_opt_ptr = NULL;
+    if (want_network && flag_on(BG_NATIVE_MODE)) {
+        memset(&start_opt, 0, sizeof start_opt);
+        start_opt.size = sizeof start_opt;
+        start_opt.mpidstack = PSP_MEMORY_PARTITION_USER;
+        start_opt.stacksize = 32u * 1024u;
+        start_opt.priority = 0x32;
+        start_opt.attribute = PSP_THREAD_ATTR_USER;
+        start_opt_ptr = &start_opt;
+        logline("BG19: start module with 32 KiB USER stack");
+    }
     /* Module manager copies stream arguments before returning. GAME owns
      * the USER-partition PCM buffer; never pass kernel-only pointers. */
     int started = sceKernelStartModule(uid,
         want_network && args_ptr ? (SceSize)args_size : 0,
-        want_network && args_ptr ? (void *)args_ptr : NULL, &status, NULL);
+        want_network && args_ptr ? (void *)args_ptr : NULL,
+        &status, start_opt_ptr);
     bgload_log_code(logline, "BGLOAD: start API return", started);
     bgload_log_code(logline, "BGLOAD: start module status", status);
     if (started < 0 || status < 0) {
