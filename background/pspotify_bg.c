@@ -272,7 +272,8 @@ static void bg_flush_deferred_settings(void)
 }
 
 /* L+R+TRIANGLE menu. Game controller input is captured in bg_input.c.
- * Returns 1=next, -1=previous, 2=pause, 3=toggle enabled. */
+ * Returns 1=next, -1=previous, 2=pause, 3=toggle enabled,
+ * 4=manual network preflight trigger (only while menu closed). */
 static int bg_controls(int *enabled, int *paused, int *row, int *at,
                        int audio_in_use)
 {
@@ -382,6 +383,12 @@ static int bg_controls(int *enabled, int *paused, int *row, int *at,
         return 0;
     }
 
+    /* BG-14I: deliberately start network only after GAME reaches gameplay.
+     * No network activity at boot even if both flag files are armed.
+     * Keep the menu closed; never load a module while user GAME is frozen. */
+    const unsigned net_chord = PSP_CTRL_SELECT | PSP_CTRL_START | PSP_CTRL_SQUARE;
+    if ((btn & net_chord) == net_chord && (pressed & PSP_CTRL_SQUARE))
+        return 4;
     if ((btn & PSP_CTRL_SELECT) && (pressed & PSP_CTRL_RTRIGGER)) return 1;
     if ((btn & PSP_CTRL_SELECT) && (pressed & PSP_CTRL_LTRIGGER)) return -1;
     if ((btn & PSP_CTRL_SELECT) && (pressed & PSP_CTRL_SQUARE)) {
@@ -423,8 +430,10 @@ static int bg_main_thread(SceSize args, void *argp)
         bg_log("BG: WARNING controller capture unavailable; menu buttons may reach the game");
 
     bg_scan_tracks();
-    /* BG-14F: default OFF; separate flags explicitly permit one user-mode module. */
+    /* BG-14I: only canary may start at GAME boot. Network needs a
+     * separate in-game SELECT+START+SQUARE request and BOTH file flags. */
     bg_user_loader_start(bg_log);
+    bg_log("BGLOAD: network auto-start disabled; manual chord required");
     const int net_probe_enabled = bg_net_probe_enabled();
     if (net_probe_enabled) bg_log("BGNET: passive probe enabled; no connection will be started");
     int enabled = bg_enabled(),paused = 0,row = 0,at = 0,invalid = 0;
@@ -446,6 +455,10 @@ static int bg_main_thread(SceSize args, void *argp)
             bg_net_probe_poll(bg_log);
         const int command = bg_controls(&enabled,&paused,&row,&at,
                                         channel >= 0 || use_src || wav_fd >= 0);
+        if (command == 4 && !bg_pause_active()) {
+            bg_log("BGLOAD: manual network chord received in GAME");
+            bg_user_loader_start_network(bg_log);
+        }
         bg_overlay_state(enabled,bg_volume,bg_game_audio_volume(),
                          bg_game_audio_available(),paused,row,at);
 
