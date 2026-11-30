@@ -140,7 +140,7 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         goto exit;
     }
 
-    bg_native_player_bind(ring, stop);
+    bg_native_player_bind(ring, stop, log_text);
     int current = 0;
     while (!*stop) {
         const char *id = custom ? manual_ids[current] : liked_tracks[current].id;
