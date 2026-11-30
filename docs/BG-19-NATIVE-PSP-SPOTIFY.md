@@ -324,3 +324,39 @@ Build new source (do not reuse the failed PRX):
 Review the psp-size memory figures before safe USER-only installation
 with .\tools\install_bg19_native.ps1. If 0x800200D9 persists,
 measure live GAME USER memory rather than changing network/auth code.
+
+## Hardware check 2 — USER PRX loaded but start returned 0x80020190
+
+The second PSP-3000 hardware run successfully allocated the GAME PCM ring
+and loaded the BG-19 USER PRX (positive module IDs 0x00F2D835 and
+0x00F2622F). However sceKernelStartModule returned 0x80020190 twice
+with untouched start status 0xFFFFFFFF. The code for module_start() was
+therefore not reached. Official PSP SDK names this
+SCE_KERNEL_ERROR_NO_MEMORY (no memory); a likely specific cause is
+the default 256 KiB module-start thread stack requested while a
+large GAME already occupies most USER RAM.
+
+Targeted correction: background/bg_user_loader.c sets a
+SceKernelSMOption with USER partition, 32 KiB start stack, priority
+0x32, USER thread attribute, only when native-mode.txt=1. Other BG-18
+network/canary paths retain the legacy NULL start options. The native
+worker's separate 64 KiB thread stack remains unchanged.
+
+New build-only command (GAME loader, not the already-built USER PRX):
+
+    cd D:\Projects\PSPotify-ME
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_game.ps1
+
+The experimental installation script has been updated to install
+both freshly built GAME loader PRX and BG-19 native USER PRX, after
+backing up their previous installed versions and current flag files.
+Importantly, the first verified BG-18 baseline backup
+bg19-backups/20261201_001633 is pinned for actual rollback;
+later per-installation backups may already contain BG-19 USER.
+
+Once the build completes without import warnings and the new GAME PRX
+exists, install with .\tools\install_bg19_native.ps1 and test one
+manual SELECT+START+SQUARE request. The hardware result is unknown.
+Restoring with .\tools\restore_bg18.ps1 now replaces BOTH original
+BG-18 PRXs and the original flags from the pinned verified baseline.
