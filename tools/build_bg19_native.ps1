@@ -31,7 +31,7 @@ if ($LASTEXITCODE -ne 0) { throw "BG-19 USER PRX clean failed" }
 
 # Record the exact PSP compiler/linker diagnostic, not just the wrapper
 # exception. Single-threaded make keeps the original first error readable.
-$log = "D:\\Projects\\PSPotify-ME\\bg19_compile.log"
+$log = Join-Path (Get-Location).Path "bg19_compile.log"
 $buildOutput = @(docker run --rm -v $volume -w /workspace pspdev/pspdev:latest make -C background/native_worker -j1 2>&1)
 $buildExit = $LASTEXITCODE
 $buildLines = @($buildOutput | ForEach-Object { $_.ToString() })
@@ -40,6 +40,17 @@ $buildLines | Select-Object -Last 35 | ForEach-Object { Write-Host $_ }
 if ($buildExit -ne 0) {
     Write-Host "BG-19 compiler/linker output saved: $log" -ForegroundColor Yellow
     throw "BG-19 USER PRX compile/link failed (exit=$buildExit); see $log. DO NOT INSTALL."
+}
+if ($buildLines -match 'stubs out of order|could not fixup imports') {
+    throw "BG-19 produced unsafe PSP import-order warnings. See $log. DO NOT INSTALL."
+}
+
+# The PSP linker can return exit 0 even with broken firmware imports.
+# Validate NID/stub continuity in the linked ELF using Windows Python.
+$elf = "D:\Projects\PSPotify-ME\background\native_worker\pspotify_bg_net.elf"
+py scripts\verify_bg19_imports.py $elf
+if ($LASTEXITCODE -ne 0) {
+    throw "BG-19 firmware import table verification failed. DO NOT INSTALL."
 }
 
 $bin = "D:\Projects\PSPotify-ME\background\native_worker\pspotify_bg_net.prx"
