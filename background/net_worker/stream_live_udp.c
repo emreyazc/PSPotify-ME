@@ -17,6 +17,7 @@
 #define LIVE_UDP_PORT 19116
 #define LIVE_FRAMES 256u
 #define LIVE_HEADER 20u
+#define LIVE_CTRL_BYTES 20u
 #define LIVE_PACKET_BYTES (LIVE_HEADER + LIVE_FRAMES * 4u)
 #define LIVE_POLL_MS 50
 #define LIVE_START_WAIT_US 15000000u
@@ -69,6 +70,46 @@ static uint32_t read_be32(const unsigned char *p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
+static void write_be32(unsigned char *p, uint32_t value)
+{
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+/* Send only to the authenticated current audio sender's source socket.
+ * PC can receive controls on that same UDP socket, no PC firewall inbound
+ * listening port or extra handshake. Do not ACK on send failure. */
+static void send_pending_control(int s, BgStreamRing *ring,
+                                 const struct sockaddr_in *peer,
+                                 const unsigned char key[8],
+                                 void (*log_text)(const char *))
+{
+    uint32_t sequence, command;
+    if (!bg_stream_control_pending(ring, &sequence, &command)) return;
+    unsigned char data[LIVE_CTRL_BYTES];
+    memcpy(data, "PSC1", 4);
+    memcpy(data + 4, key, 8);
+    write_be32(data + 12, sequence);
+    data[16] = 0;
+    data[17] = (unsigned char)command;
+    data[18] = data[19] = 0;
+    /* Small redundant datagrams survive occasional WLAN packet loss.
+     * PC deduplicates by sequence; control never waits for a response. */
+    int sent = 0;
+    for (int i = 0; i < 3; ++i) {
+        int n = (int)sceNetInetSendto(s, data, sizeof data, 0,
+                                     (const struct sockaddr *)peer, sizeof(*peer));
+        if (n == (int)sizeof data) sent = 1;
+    }
+    if (sent) {
+        bg_stream_control_ack(ring, sequence);
+        log_text(command == BG_STREAM_CONTROL_NEXT ? "BGCTRL: NEXT sent to PC" :
+                 command == BG_STREAM_CONTROL_PREV ? "BGCTRL: PREV sent to PC" :
+                 "BGCTRL: PLAY_PAUSE sent to PC");
+    }
+}
 
 void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
                          void (*log_text)(const char *),
@@ -113,6 +154,9 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
     uint32_t expected = 0;
     uint32_t received = 0, dropped = 0, lost = 0;
     int has_seq = 0;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof peer);
+    int have_peer = 0;
 
     while (!*stop) {
         unsigned int now = sceKernelGetSystemTimeLow();
@@ -130,6 +174,9 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
             break;
         }
 
+        if (have_peer)
+            send_pending_control(s, ring, &peer, key, log_text);
+
         SceNetInetPollfd pfd;
         memset(&pfd, 0, sizeof pfd);
         pfd.fd = s;
@@ -142,8 +189,12 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
         if (polled == 0 || !(pfd.revents & SCE_NET_INET_POLLIN))
             continue;
 
+        struct sockaddr_in source;
+        memset(&source, 0, sizeof source);
+        socklen_t source_len = sizeof source;
         int n = (int)sceNetInetRecvfrom(s, live_packet,
-                                        sizeof live_packet, 0, NULL, NULL);
+                                        sizeof live_packet, 0,
+                                        (struct sockaddr *)&source, &source_len);
         if (n < (int)LIVE_HEADER)
             continue;
         if (memcmp(live_packet, "PSA1", 4) ||
@@ -154,8 +205,12 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
                                (unsigned int)live_packet[17];
         if (!frames || frames > LIVE_FRAMES ||
             live_packet[18] != 0 || live_packet[19] != 0 ||
-            n != (int)(LIVE_HEADER + frames * 4u))
+            n != (int)(LIVE_HEADER + frames * 4u) ||
+            source_len != sizeof source || source.sin_family != AF_INET)
             continue;
+        /* Authenticated packets select PC's return address. */
+        peer = source;
+        have_peer = 1;
         /* PCM is little-endian on sender and PSP Allegrex. Copy into
          * aligned scratch rather than dereferencing unaligned UDP data. */
         static int16_t samples[LIVE_FRAMES * 2u] __attribute__((aligned(64)));
@@ -164,7 +219,9 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
         if (!has_seq) {
             expected = seq;
             has_seq = 1;
+            ring->control_active = 1;
             log_text("BGSPOTIFY: first authenticated Spotify audio packet");
+            log_text("BGCTRL: media control mailbox ready");
         }
         uint32_t gap = seq - expected;
         if (gap != 0) {
@@ -195,6 +252,7 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
     log_code("BGSPOTIFY: late/overflow packets", (int)dropped);
 
 finish:
+    ring->control_active = 0;
     sceNetInetClose(s);
     bg_stream_ring_end(ring);
     log_text("BGSPOTIFY: live PCM receiver finished; EOS signaled");
