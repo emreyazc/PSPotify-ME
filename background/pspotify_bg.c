@@ -14,6 +14,7 @@
 #include <pspsdk.h>
 #include "bg_audio.h"
 #include "bg_pcm_source.h"
+#include "bg_stream_bridge.h"
 #include "bg_net_probe.h"
 #include "bg_user_loader.h"
 #include "bg_overlay.h"
@@ -438,6 +439,7 @@ static int bg_main_thread(SceSize args, void *argp)
     if (net_probe_enabled) bg_log("BGNET: passive probe enabled; no connection will be started");
     int enabled = bg_enabled(),paused = 0,row = 0,at = 0,invalid = 0;
     int channel = -1,use_src = 0;
+    int stream_active = 0;
     SceUID wav_fd = -1;
     BgWav wav;
     memset(&wav,0,sizeof wav);
@@ -457,7 +459,11 @@ static int bg_main_thread(SceSize args, void *argp)
                                         channel >= 0 || use_src || wav_fd >= 0);
         if (command == 4 && !bg_pause_active()) {
             bg_log("BGLOAD: manual network chord received in GAME");
-            bg_user_loader_start_network(bg_log);
+            BgStreamLaunch launch;
+            if (bg_stream_bridge_prepare(&launch, bg_log))
+                bg_user_loader_start_network_stream(bg_log, sizeof(launch), &launch);
+            else
+                bg_user_loader_start_network(bg_log);
         }
         bg_overlay_state(enabled,bg_volume,bg_game_audio_volume(),
                          bg_game_audio_available(),paused,row,at);
@@ -484,13 +490,24 @@ static int bg_main_thread(SceSize args, void *argp)
         }
 
         if (!enabled) {
+            stream_active = 0;
             if (wav_fd >= 0) { bg_pcm_close(wav_fd); wav_fd=-1; }
             if (channel >= 0) { sceAudioChRelease(channel); channel=-1; }
             if (use_src) { sceAudioSRCChRelease(); use_src=0; }
             sceKernelDelayThread(25000);
             continue;
         }
-        if (paused || !bg_track_count) {
+        /* Do not switch away from a working WAV until the producer has
+         * buffered at least half a second of PCM. Network/decoder work
+         * never runs inside this GAME audio worker. */
+        BgStreamRing *ready_ring = bg_stream_bridge_ring();
+        if (!stream_active && ready_ring &&
+            bg_stream_ring_available(ready_ring) >= BG_STREAM_PREBUFFER_FRAMES) {
+            if (wav_fd >= 0) { bg_pcm_close(wav_fd); wav_fd = -1; }
+            stream_active = 1;
+            bg_log("BGSTREAM: buffered stream selected; WAV suspended");
+        }
+        if (paused || (!bg_track_count && !stream_active)) {
             sceKernelDelayThread(25000);
             continue;
         }
@@ -507,6 +524,30 @@ static int bg_main_thread(SceSize args, void *argp)
                     continue;
                 }
             } else bg_log("BG: spare PCM channel reserved");
+        }
+        /* Existing GAME audio channel/volume hooks also output the stream.
+         * Silence-pad on underrun rather than waiting on the network. */
+        if (stream_active) {
+            BgStreamRing *ring = bg_stream_bridge_ring();
+            if (!ring || bg_stream_ring_finished(ring)) {
+                stream_active = 0;
+                bg_log("BGSTREAM: producer finished; WAV fallback");
+                continue;
+            }
+            bg_stream_ring_pop(ring, bg_out, BG_FRAMES);
+            {
+                int volume = PSP_AUDIO_VOLUME_MAX * bg_volume / 100;
+                int result = use_src ?
+                    sceAudioSRCOutputBlocking(volume, bg_out) :
+                    sceAudioOutputBlocking(channel, volume, bg_out);
+                if (result < 0) {
+                    bg_log_audio_error(result, use_src);
+                    stream_active = 0;
+                    enabled = 0;
+                    bg_write_enabled(0);
+                }
+            }
+            continue;
         }
         if (wav_fd < 0) {
             wav_fd=bg_open_track(at,&wav);
