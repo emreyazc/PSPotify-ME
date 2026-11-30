@@ -19,10 +19,11 @@ import secrets
 import socket
 import struct
 import sys
+import threading
 import time
 
 from spotify_remote_controls import (
-    NAMES, parse_control, send_windows_media_key,
+    HEARTBEAT_MAGIC, NAMES, parse_control, send_windows_media_key,
 )
 
 RATE = 44100
@@ -50,6 +51,48 @@ def self_test() -> None:
     assert HEADER.unpack(packet[: HEADER.size]) == (MAGIC, key, 123, 256, 0)
     assert packet[HEADER.size :] == payload
     print("BG-17 packet framing: PASS")
+
+
+
+def remote_controls_worker(
+    sock: socket.socket,
+    address: tuple[str, int],
+    key: bytes,
+    stop: threading.Event,
+) -> None:
+    """Independent of WASAPI capture: PAUSE cannot block RESUME controls.
+
+    Heartbeats from the same ephemeral audio UDP socket retain the user's
+    in-GAME PCM session during an arbitrarily long Spotify pause, even if
+    Windows loopback record() waits for a new audio event.
+    """
+    previous_sequence: int | None = None
+    last_heartbeat = time.monotonic()
+    heartbeat = HEARTBEAT_MAGIC + key  # 12 authenticated bytes
+    while not stop.is_set():
+        try:
+            if select.select([sock], [], [], 0.1)[0]:
+                packet, origin = sock.recvfrom(128)
+                parsed = parse_control(
+                    packet, key, origin[0], address[0], previous_sequence,
+                )
+                if parsed is not None:
+                    seq, cmd = parsed
+                    previous_sequence = seq  # replay guard before OS action
+                    try:
+                        send_windows_media_key(cmd)
+                        print(f"BG-18 media control from PSP: {NAMES[cmd]}", flush=True)
+                    except OSError as exc:
+                        print(f"BG-18 media key failed: {exc}", file=sys.stderr)
+
+            now = time.monotonic()
+            if now - last_heartbeat >= 1.0:
+                sock.sendto(heartbeat, address)
+                last_heartbeat = now
+        except OSError as exc:
+            if not stop.is_set():
+                print(f"BG-18 control connection error: {exc}", file=sys.stderr)
+            return
 
 
 def main() -> int:
@@ -132,8 +175,15 @@ def main() -> int:
     sequence = secrets.randbits(32)
     packets_sent = 0
     last_status = time.monotonic()
-    previous_control_sequence = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    controls_stop = threading.Event()
+    controls_thread = threading.Thread(
+        target=remote_controls_worker,
+        args=(sock, address, key, controls_stop),
+        daemon=True,
+        name="pspotify_bg18_remote",
+    )
+    controls_thread.start()
     try:
         # SoundCard/WASAPI records float PCM and resamples to 44100 Hz if
         # supported by the output device. Use modest 1024-frame chunks.
@@ -166,30 +216,7 @@ def main() -> int:
                     sock.sendto(packet, address)
                     sequence = (sequence + 1) & 0xFFFFFFFF
                     packets_sent += 1
-                # The existing audio sender socket has an ephemeral local port.
-                # USER PRX replies to this exact socket after authenticating
-                # audio, so no extra listener port or firewall rule is needed.
-                # Zero-timeout polling never stalls WASAPI audio capture.
-                for _ in range(12):
-                    if not select.select([sock], [], [], 0)[0]:
-                        break
-                    control_packet, origin = sock.recvfrom(128)
-                    accepted = parse_control(
-                        control_packet, key, origin[0], str(target_ip),
-                        previous_control_sequence,
-                    )
-                    if accepted is None:
-                        continue
-                    cmd_seq, cmd = accepted
-                    # Mark this authenticated command handled even if Windows
-                    # rejects SendInput; never execute a retransmission twice.
-                    previous_control_sequence = cmd_seq
-                    try:
-                        send_windows_media_key(cmd)
-                        print(f"BG-18 media control from PSP: {NAMES[cmd]}", flush=True)
-                    except OSError as exc:
-                        print(f"BG-18 media key failed: {exc}", file=sys.stderr)
-
+                # The remote listener runs independently of WASAPI capture.
                 now = time.monotonic()
                 if now - last_status >= 5.0:
                     print(f"Live streaming; UDP packets sent: {packets_sent}", flush=True)
@@ -197,6 +224,8 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nSpotify audio sender stopped.")
     finally:
+        controls_stop.set()
+        controls_thread.join(timeout=1.0)
         sock.close()
     return 0
 
