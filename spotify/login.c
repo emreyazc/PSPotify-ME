@@ -134,7 +134,9 @@ int spotify_login(spotify_session *session, spotify_config *cfg)
             parse_ap_welcome(rx_buf, (size_t)rx_len, canonical_uname, sizeof(canonical_uname),
                              new_blob, &new_blob_len, sizeof(new_blob));
 
+#ifndef PSPOTIFY_BG_NATIVE
             pspDebugScreenClear();
+#endif /* The GAME framebuffer belongs to the running game. */
             log_printf("========================================\n");
             log_printf("SPOTIFY LOGIN SUCCESSFUL!\n");
             if (canonical_uname[0]) {
