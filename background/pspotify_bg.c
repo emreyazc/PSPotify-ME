@@ -443,7 +443,7 @@ static int bg_main_thread(SceSize args, void *argp)
     SceUID wav_fd = -1;
     BgWav wav;
     memset(&wav,0,sizeof wav);
-    bg_log("BG: L+R+TRIANGLE menu; no Spotify streaming yet");
+    bg_log("BG: L+R+TRIANGLE menu; BG-18 Spotify LIVE media controls available");
 
     while (!bg_stop) {
         /* Independent overlay watchdog can recover game freeze if this
