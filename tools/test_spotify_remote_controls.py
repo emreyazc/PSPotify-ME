@@ -4,7 +4,7 @@ import unittest
 
 from spotify_remote_controls import (
     CMD_NEXT, CMD_PLAY_PAUSE, CMD_PREV, CONTROL_HEADER, CONTROL_MAGIC,
-    parse_control,
+    HEARTBEAT_MAGIC, parse_control,
 )
 
 
@@ -50,6 +50,23 @@ class RemoteControlProtocolTests(unittest.TestCase):
         self.assertEqual(parse_control(
             self.packet(seq=11), self.key, self.ip, self.ip, 10
         ), (11, CMD_NEXT))
+
+    def test_heartbeat_is_not_media_command(self):
+        # Heartbeat stays a separate 12-byte data-plane packet.
+        heartbeat = HEARTBEAT_MAGIC + self.key
+        self.assertEqual(len(heartbeat), 12)
+        self.assertIsNone(parse_control(
+            heartbeat, self.key, self.ip, self.ip, None
+        ))
+
+    def test_windows_media_keyboard_structure(self):
+        # Host unit test on Windows catches SendInput ABI packing errors.
+        import ctypes
+        import os
+        from spotify_remote_controls import _INPUT
+        if os.name == "nt":
+            expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+            self.assertEqual(ctypes.sizeof(_INPUT), expected)
 
     def test_sequence_wrap(self):
         self.assertEqual(parse_control(
