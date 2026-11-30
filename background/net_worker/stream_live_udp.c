@@ -195,6 +195,19 @@ void bg_live_udp_receive(BgStreamRing *ring, volatile int *stop,
         int n = (int)sceNetInetRecvfrom(s, live_packet,
                                         sizeof live_packet, 0,
                                         (struct sockaddr *)&source, &source_len);
+        /* PC sender's independent control thread sends an authenticated
+         * heartbeat while the Windows audio capture may be idle during
+         * Spotify PAUSE. Only accept from the established sender socket.
+         * Heartbeats do not inject PCM and cannot activate a new stream. */
+        if (n == 12 && has_seq && have_peer &&
+            source_len == sizeof source &&
+            source.sin_addr.s_addr == peer.sin_addr.s_addr &&
+            source.sin_port == peer.sin_port &&
+            !memcmp(live_packet, "PSH1", 4) &&
+            !memcmp(live_packet + 4, key, 8)) {
+            last_packet = sceKernelGetSystemTimeLow();
+            continue;
+        }
         if (n < (int)LIVE_HEADER)
             continue;
         if (memcmp(live_packet, "PSA1", 4) ||
