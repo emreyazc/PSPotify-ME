@@ -183,3 +183,14 @@ fully responsive over long periods, network loss recovery and resulting
 WAV fallback, latency metrics, sustained streaming stability, and full
 PSP-only (no PC) Spotify playback. No claim of native Spotify decoding in
 GAME mode. Keep the sender running for the stream; Ctrl+C ends it.
+
+
+## Gameplay and streaming coexistence confirmation
+
+Following the initial audible Spotify stream success, the user confirmed
+that Metal Slug remained normally playable while Spotify music continued.
+The user reported no noticeable gameplay slowdown, interruption or music
+problem during the session (30 Nov 2026). This upgrades the BG-17 hardware
+acceptance from **audio heard** to **audio and gameplay coexist successfully
+in the observed session**. Longer sessions, other games, network recovery,
+and independent PSP-only Spotify decoding remain unverified.
