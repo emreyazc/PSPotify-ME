@@ -246,3 +246,54 @@ non-contiguous NID/stub ranges.
 confirm (a) both link and PRX generation complete, (b) zero import
 order warnings, and (c) `BG-19 imports PASS` from structural verifier.
 Still no PSP copy before these checks and runtime safety review.
+
+
+## BG-19 cross-build gate cleared / first hardware trial
+
+The user confirmed that a complete native USER PRX build finished with
+`psp-fixup-imports` showing **no warnings**, `psp-prxgen` producing
+`background/native_worker/pspotify_bg_net.prx`, and the independent
+structural verifier reporting:
+
+```
+BG-19 imports PASS: 13 contiguous firmware tables, 73 functions
+BG-19 Native USER PRX built
+```
+
+This establishes ELF/PRX import structural integrity on host only.
+**Native Spotify authentication, CPU Vorbis performance and gameplay
+coexistence have not been tested on real PSP hardware.**
+
+For the first native trial, install **only** the new USER PRX. Do not
+replace BG-18 GAME PRX or PSPotify EBOOT. Use the repository's
+backup-and-rollback scripts from Windows PowerShell **with PSP GAME
+closed and PSP USB mounted as E:**:
+
+```powershell
+cd D:\Projects\PSPotify-ME
+git pull --ff-only origin feature/bg19-native-spotify
+.\tools\install_bg19_native.ps1
+```
+
+That script saves a timestamped *PC-side* backup of both accepted BG-18
+PRXs and existing flag file states at
+`D:\Projects\PSPotify-ME\bg19-backups\<timestamp>`. It also verifies
+the new USER PRX SHA-256 after copying, switches only the native flags,
+and preserves EBOOT credentials at `PSP/GAME/PSPOTIFY/spotify.cfg`.
+
+After a clean native hardware trial, collect the *native worker* log
+and the GAME status log. Do not copy or paste `spotify.cfg`, `stream-key.txt`,
+`spotify.log`, OAuth tokens, or authentication blobs.
+
+If the native worker fails or the game stops responding, **exit GAME**,
+reconnect PSP in USB mode, and restore the accepted BG-18 binary and
+flags via:
+
+```powershell
+cd D:\Projects\PSPotify-ME
+.\tools\restore_bg18.ps1
+```
+
+The rollback script verifies the unmodified BG-18 GAME PRX and restores
+the original USER PRX and previous flag file states. BG-18 gameplay audio
+and Windows bridge remain the known-good fallback.
