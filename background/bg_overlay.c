@@ -76,7 +76,7 @@ static const Glyph font[] = {
 
 static volatile int visible, running, track_idx;
 static volatile int music_active, music_volume = 70, game_volume = 100;
-static volatile int game_hook, music_paused, selected;
+static volatile int game_hook, music_paused, selected, spotify_live_active;
 static SceUID draw_thread = -1;
 /* Hook is in the GAME syscall dispatcher: callers still receive the result
  * from the original unmodified sceDisplaySetFrameBuf implementation. */
@@ -176,7 +176,8 @@ static void draw_menu(Canvas *f)
             txt(f,x+228,py,value,(r==2&&!game_hook)?muted:green,1);
         }
     }
-    if(!game_hook)txt(f,x+16,y+172,"GAME AUDIO HOOK UNAVAILABLE",muted,1);
+    if(spotify_live_active)txt(f,x+16,y+172,"SPOTIFY LIVE - PC CONTROL",green,1);
+    else if(!game_hook)txt(f,x+16,y+172,"GAME AUDIO HOOK UNAVAILABLE",muted,1);
     else txt(f,x+16,y+172,music_paused?"PAUSED":"PLAYING",muted,1);
     txt(f,x+16,y+186,"L R TRI MENU  X ACTION",muted,1);
 }
@@ -356,9 +357,10 @@ void bg_overlay_show(int show)
     visible = show;
 }
 int bg_overlay_visible(void){return visible;}
-void bg_overlay_state(int active,int mvol,int gvol,int hooks,int paused,int row,int track)
+void bg_overlay_state(int active,int mvol,int gvol,int hooks,int paused,int row,int track,int spotify_live)
 {
     music_active=active;music_volume=mvol;game_volume=gvol;
     game_hook=hooks;music_paused=paused;selected=row;track_idx=track;
+    spotify_live_active=spotify_live;
     (void)track_idx;
 }
