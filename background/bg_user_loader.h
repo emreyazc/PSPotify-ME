@@ -1,7 +1,8 @@
 #ifndef PSPOTIFY_BG_USER_LOADER_H
 #define PSPOTIFY_BG_USER_LOADER_H
-/* BG-14H: canary + dual-opt-in network user PRX; no GAME network unload. */
+/* BG-14I: canary auto-start; network requires manual in-GAME request. */
 void bg_user_loader_start(void (*logline)(const char *));
+void bg_user_loader_start_network(void (*logline)(const char *));
 void bg_user_loader_stop(void (*logline)(const char *));
 /* Canary-only in-GAME 8s stop/unload; network worker self-cleans. */
 void bg_user_loader_poll(void (*logline)(const char *));
