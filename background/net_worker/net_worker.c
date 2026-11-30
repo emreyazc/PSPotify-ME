@@ -163,6 +163,76 @@ static int cleanup_network(void)
     return failures;
 }
 
+/* The saved profile number alone does not identify the current SSID.
+ * Read live APCTL information only after GOT_IP. Never log keys or BSSID.
+ * SSIDs may contain non-ASCII bytes; preserve those and replace control
+ * characters so arbitrary AP names cannot forge log lines. */
+static void log_apctl_value(const char *label, int info_code)
+{
+    SceNetApctlInfo info;
+    memset(&info, 0, sizeof(info));
+    int rc = sceNetApctlGetInfo(info_code, &info);
+    if (rc < 0) {
+        log_error("BGNET: APCTL address info read failed", rc);
+        return;
+    }
+
+    const char *value = NULL;
+    if (info_code == PSP_NET_APCTL_INFO_IP) value = info.ip;
+    else if (info_code == PSP_NET_APCTL_INFO_GATEWAY) value = info.gateway;
+    else if (info_code == PSP_NET_APCTL_INFO_PRIMDNS) value = info.primaryDns;
+    if (!value) return;
+
+    char line[96];
+    unsigned int pos = 0;
+    while (label[pos] && pos < sizeof(line) - 1) {
+        line[pos] = label[pos];
+        ++pos;
+    }
+    /* The firmware-defined address fields are each 16 bytes. */
+    for (unsigned int i = 0; i < 16 && pos < sizeof(line) - 1; ++i) {
+        unsigned char byte = (unsigned char)value[i];
+        if (byte == 0) break;
+        line[pos++] = (byte >= 32 && byte <= 126) ? (char)byte : '_';
+    }
+    line[pos] = '\0';
+    log_text(line);
+}
+
+static void log_connected_network(int profile)
+{
+    if (profile > 0)
+        log_error("BGNET: connected saved profile", profile);
+    else
+        log_text("BGNET: using pre-existing APCTL connection");
+
+    SceNetApctlInfo info;
+    memset(&info, 0, sizeof(info));
+    int rc = sceNetApctlGetInfo(PSP_NET_APCTL_INFO_SSID_LENGTH, &info);
+    unsigned int ssid_length = 32;
+    if (rc == 0 && info.ssidLength <= 32)
+        ssid_length = info.ssidLength;
+
+    memset(&info, 0, sizeof(info));
+    rc = sceNetApctlGetInfo(PSP_NET_APCTL_INFO_SSID, &info);
+    if (rc < 0) {
+        log_error("BGNET: APCTL SSID read failed", rc);
+    } else {
+        char line[64] = "BGNET: connected SSID ";
+        unsigned int pos = (unsigned int)strlen(line);
+        for (unsigned int i = 0; i < ssid_length && pos < sizeof(line) - 1; ++i) {
+            unsigned char byte = info.ssid[i];
+            if (byte == 0) break;
+            line[pos++] = (byte >= 32 && byte != 127) ? (char)byte : '_';
+        }
+        line[pos] = '\0';
+        log_text(line);
+    }
+    log_apctl_value("BGNET: assigned IP ", PSP_NET_APCTL_INFO_IP);
+    log_apctl_value("BGNET: gateway ", PSP_NET_APCTL_INFO_GATEWAY);
+    log_apctl_value("BGNET: primary DNS ", PSP_NET_APCTL_INFO_PRIMDNS);
+}
+
 static int connect_saved_profile(void)
 {
     int state = 0;
@@ -173,6 +243,7 @@ static int connect_saved_profile(void)
     }
     if (state == PSP_NET_APCTL_STATE_GOT_IP) {
         log_text("BGNET: pre-existing connection GOT_IP; no new connection requested");
+        log_connected_network(0);
         return 0;
     }
     /* Do not take over a game's connection currently in progress. */
@@ -206,6 +277,7 @@ static int connect_saved_profile(void)
             }
             if (state == PSP_NET_APCTL_STATE_GOT_IP) {
                 log_text("BGNET: profile connected and GOT_IP");
+                log_connected_network(profile);
                 return 0;
             }
             sceKernelDelayThread(WAIT_STEP_US);
