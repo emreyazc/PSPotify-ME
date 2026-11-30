@@ -126,7 +126,7 @@ static void bg_user_loader_start_mode(void (*logline)(const char *), int explici
     canary_started_us = sceKernelGetSystemTimeLow();
     canary_auto_stop_pending = 1;
     if (loaded_network) {
-        logline("BGLOAD: network PRX started; bounded 45s hardware preflight");
+        logline("BGLOAD: network PRX started; Wi-Fi connection setup bounded 45s");
         logline("BGLOAD: network companion self-cleans; no GAME timed unload");
     } else {
         logline("BGLOAD: user-mode canary started");
