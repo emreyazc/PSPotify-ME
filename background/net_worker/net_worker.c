@@ -1,4 +1,4 @@
-/* BG-15A: explicitly armed DNS-free HTTP reachability probe from a manual-only
+/* BG-15B: bounded nonblocking DNS-free HTTP reachability probe from a manual-only
  * user-mode network worker. No Spotify credentials, TLS or GAME hooks.
  */
 #include <pspkernel.h>
@@ -23,6 +23,9 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define HTTP_HOST "one.one.one.one"
 #define HTTP_IPV4 0x01010101u /* 1.1.1.1, Cloudflare-owned public endpoint */
 #define HTTP_SOCKET_TIMEOUT_US 3000000u
+#define HTTP_CONNECT_DEADLINE_US 5000000u
+#define HTTP_IO_DEADLINE_US 5000000u
+#define HTTP_POLL_SLICE_MS 100
 #define PROFILE_TIMEOUT_STEPS 150
 #define WAIT_STEP_US 100000
 #define NET_PREFLIGHT_LIFETIME_US 45000000u
@@ -108,25 +111,56 @@ static int initialize_network(void)
     return 0;
 }
 
-static void cleanup_network(void)
+static int log_cleanup_result(const char *name, int ret)
 {
-    /* Do not disconnect an existing connection owned by the game. */
+    if (ret < 0) {
+        log_error(name, ret);
+        return 1;
+    }
+    return 0;
+}
+
+static int cleanup_network(void)
+{
+    int failures = 0;
+    /* Do not disconnect an existing connection owned by the game.
+     * Preserve the BG-14I resource ownership rules and teardown order. */
     if (own_connection) {
-        sceNetApctlDisconnect();
+        failures += log_cleanup_result("BGNET: disconnect failed",
+                                       sceNetApctlDisconnect());
         own_connection = 0;
     }
-    if (own_apctl) { sceNetApctlTerm(); own_apctl = 0; }
-    if (own_resolver) { sceNetResolverTerm(); own_resolver = 0; }
-    if (own_inet) { sceNetInetTerm(); own_inet = 0; }
-    if (own_net) { sceNetTerm(); own_net = 0; }
+    if (own_apctl) {
+        failures += log_cleanup_result("BGNET: apctl term failed",
+                                       sceNetApctlTerm());
+        own_apctl = 0;
+    }
+    if (own_resolver) {
+        failures += log_cleanup_result("BGNET: resolver term failed",
+                                       sceNetResolverTerm());
+        own_resolver = 0;
+    }
+    if (own_inet) {
+        failures += log_cleanup_result("BGNET: inet term failed",
+                                       sceNetInetTerm());
+        own_inet = 0;
+    }
+    if (own_net) {
+        failures += log_cleanup_result("BGNET: net term failed",
+                                       sceNetTerm());
+        own_net = 0;
+    }
     if (own_inet_module) {
-        sceUtilityUnloadNetModule(PSP_NET_MODULE_INET);
+        failures += log_cleanup_result("BGNET: inet module unload failed",
+                     sceUtilityUnloadNetModule(PSP_NET_MODULE_INET));
         own_inet_module = 0;
     }
     if (own_common) {
-        sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        failures += log_cleanup_result("BGNET: common module unload failed",
+                     sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON));
         own_common = 0;
     }
+    return failures;
 }
 
 static int connect_saved_profile(void)
@@ -188,10 +222,47 @@ static int connect_saved_profile(void)
     return -1;
 }
 
-/* One tiny, opt-in, unencrypted HTTP/1.0 diagnostic.
- * No streaming, no redirects, no payload persistence, no user secrets.
- * Socket send/receive waits are bounded; TCP connect may still block
- * on hardware. The 45s worker lifetime is not an interrupt watchdog. */
+/* BG-15B: one opt-in DNS-free HTTP transport diagnostic.
+ * No credentials, audio stream or response body is ever stored.
+ * All connect/send/recv readiness waits are polled in short slices; no
+ * network operation should enter a synchronous, indefinitely blocked
+ * connect() state while the GAME is running. */
+static int http_wait_ready(int sock, short event, unsigned int started_us,
+                           unsigned int budget_us)
+{
+    while (!stop_requested && !preflight_expired()) {
+        unsigned int elapsed =
+            (unsigned int)(sceKernelGetSystemTimeLow() - started_us);
+        if (elapsed >= budget_us) return 0;
+
+        unsigned int remaining_ms = (budget_us - elapsed + 999u) / 1000u;
+        int slice_ms = remaining_ms < HTTP_POLL_SLICE_MS
+                       ? (int)remaining_ms : HTTP_POLL_SLICE_MS;
+        if (slice_ms < 1) slice_ms = 1;
+
+        SceNetInetPollfd pfd;
+        memset(&pfd, 0, sizeof(pfd));
+        pfd.fd = sock;
+        pfd.events = event | SCE_NET_INET_POLLERR |
+                     SCE_NET_INET_POLLHUP | SCE_NET_INET_POLLNVAL;
+        int rc = sceNetInetPoll(&pfd, 1, slice_ms);
+        if (rc < 0) {
+            log_error("BGHTTP: poll failed errno", sceNetInetGetErrno());
+            return -1;
+        }
+        if (rc == 0) continue;
+        /* Data can remain readable even when the peer has closed. */
+        if (pfd.revents & event) return 1;
+        if (pfd.revents & (SCE_NET_INET_POLLERR |
+                            SCE_NET_INET_POLLHUP |
+                            SCE_NET_INET_POLLNVAL)) {
+            log_error("BGHTTP: poll error events", pfd.revents);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static void http_reachability_probe(void)
 {
     if (!flag_on(HTTP_PROBE_PATH)) {
@@ -203,102 +274,172 @@ static void http_reachability_probe(void)
         return;
     }
 
-    /* BG-15A deliberately bypasses the synchronous resolver: BG-15
-     * stalled inside DNS on real PSP. This only tests IP/TCP/HTTP. */
-    log_text("BGHTTP: BG-15A DNS bypass; target 1.1.1.1:80");
-    log_text("BGHTTP: DNS not tested in this run");
-
+    log_text("BGHTTP: BG-15B direct-IP probe 1.1.1.1:80; DNS skipped");
     int sock = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
-        log_error("BGHTTP: socket failed", sock);
+        log_error("BGHTTP: socket failed errno", sceNetInetGetErrno());
         return;
     }
 
-    /* PSP SO_*TIMEO expects a single microsecond count, not timeval. */
+    int rc;
+    unsigned int one = 1;
+    rc = sceNetInetSetsockopt(sock, SOL_SOCKET, SO_NONBLOCK,
+                             &one, sizeof(one));
+    if (rc < 0) {
+        log_error("BGHTTP: nonblocking enable failed errno", sceNetInetGetErrno());
+        goto done;
+    }
+    log_text("BGHTTP: socket nonblocking enabled");
+
+    /* PSP native SO_*TIMEO values are 4-byte microsecond counters.
+     * These are defense in depth; our actual deadlines use poll(). */
     unsigned int timeout = HTTP_SOCKET_TIMEOUT_US;
     rc = sceNetInetSetsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
                              &timeout, sizeof(timeout));
     if (rc < 0) {
         log_error("BGHTTP: send timeout setup failed errno", sceNetInetGetErrno());
-        sceNetInetClose(sock);
-        return;
+        goto done;
     }
     rc = sceNetInetSetsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
                              &timeout, sizeof(timeout));
     if (rc < 0) {
         log_error("BGHTTP: recv timeout setup failed errno", sceNetInetGetErrno());
-        sceNetInetClose(sock);
-        return;
+        goto done;
     }
 
     struct sockaddr_in remote;
     memset(&remote, 0, sizeof(remote));
+    remote.sin_len = sizeof(remote);
     remote.sin_family = AF_INET;
     remote.sin_port = htons(80);
+    /* The four octets of 1.1.1.1 are identical in either byte order. */
     remote.sin_addr.s_addr = htonl(HTTP_IPV4);
-    log_text("BGHTTP: TCP connect starting");
-    rc = sceNetInetConnect(sock, (const struct sockaddr *)&remote, sizeof(remote));
+
+    log_text("BGHTTP: TCP connect starting (nonblocking)");
+    unsigned int phase_started = sceKernelGetSystemTimeLow();
+    rc = sceNetInetConnect(sock, (const struct sockaddr *)&remote,
+                           sizeof(remote));
     if (rc < 0) {
-        log_error("BGHTTP: TCP connect failed errno", sceNetInetGetErrno());
-        sceNetInetClose(sock);
-        return;
+        log_error("BGHTTP: initial connect errno", sceNetInetGetErrno());
+        int ready = http_wait_ready(sock, SCE_NET_INET_POLLOUT,
+                                    phase_started, HTTP_CONNECT_DEADLINE_US);
+        if (ready != 1) {
+            log_text(ready == 0 ? "BGHTTP: connect deadline/cancel"
+                                : "BGHTTP: connect poll error");
+            goto done;
+        }
+        int soerr = 0;
+        socklen_t soerr_len = sizeof(soerr);
+        rc = sceNetInetGetsockopt(sock, SOL_SOCKET, SO_ERROR,
+                                  &soerr, &soerr_len);
+        if (rc < 0) {
+            log_error("BGHTTP: SO_ERROR query failed errno", sceNetInetGetErrno());
+            goto done;
+        }
+        if (soerr_len != sizeof(soerr) || soerr != 0) {
+            log_error("BGHTTP: TCP connect SO_ERROR", soerr);
+            goto done;
+        }
     }
     log_text("BGHTTP: TCP connected port 80");
 
     if (stop_requested || preflight_expired()) {
-        log_text("BGHTTP: skipped request; lifetime exhausted");
-        sceNetInetClose(sock);
-        return;
+        log_text("BGHTTP: request skipped; lifetime exhausted");
+        goto done;
     }
+
     static const char request[] =
         "GET / HTTP/1.0\r\n"
-        "Host: one.one.one.one\r\n"
+        "Host: " HTTP_HOST "\r\n"
         "User-Agent: PSPotify-ME-Network-Probe/1.0\r\n"
         "Connection: close\r\n\r\n";
-    const int req_len = (int)(sizeof(request) - 1);
+
+    phase_started = sceKernelGetSystemTimeLow();
+    int req_len = (int)sizeof(request) - 1;
     int sent = 0;
     while (sent < req_len && !stop_requested && !preflight_expired()) {
-        int n = (int)sceNetInetSend(sock, request + sent, req_len - sent, 0);
-        if (n <= 0) {
-            log_error("BGHTTP: send failed errno", sceNetInetGetErrno());
-            sceNetInetClose(sock);
-            return;
+        int ready = http_wait_ready(sock, SCE_NET_INET_POLLOUT,
+                                    phase_started, HTTP_IO_DEADLINE_US);
+        if (ready != 1) {
+            log_text(ready == 0 ? "BGHTTP: send deadline/cancel"
+                                : "BGHTTP: send poll error");
+            goto done;
         }
-        sent += n;
+        int n = (int)sceNetInetSend(sock, request + sent, req_len - sent, 0);
+        if (n > 0) {
+            sent += n;
+        } else if (n == 0) {
+            log_text("BGHTTP: send returned zero");
+            goto done;
+        } else {
+            /* Nonblocking send can race poll and yield would-block.
+             * Retry only while the shared phase deadline remains. */
+            sceKernelDelayThread(10000);
+        }
     }
     if (sent != req_len) {
         log_text("BGHTTP: request canceled");
-        sceNetInetClose(sock);
-        return;
+        goto done;
     }
+    log_text("BGHTTP: request sent; awaiting status line");
 
     char reply[128];
-    int received = (int)sceNetInetRecv(sock, reply, sizeof(reply) - 1, 0);
-    if (received <= 0) {
-        log_error("BGHTTP: receive failed errno", sceNetInetGetErrno());
-        sceNetInetClose(sock);
-        return;
+    int used = 0, last_recv_errno = 0, line_complete = 0;
+    phase_started = sceKernelGetSystemTimeLow();
+    while (used < (int)sizeof(reply) - 1 &&
+           !stop_requested && !preflight_expired()) {
+        int ready = http_wait_ready(sock, SCE_NET_INET_POLLIN,
+                                    phase_started, HTTP_IO_DEADLINE_US);
+        if (ready != 1) {
+            log_text(ready == 0 ? "BGHTTP: receive deadline/cancel"
+                                : "BGHTTP: receive poll error");
+            break;
+        }
+        int n = (int)sceNetInetRecv(sock, reply + used,
+                                   sizeof(reply) - 1 - used, 0);
+        if (n > 0) {
+            used += n;
+            reply[used] = '\0';
+            if (strstr(reply, "\r\n") != NULL) {
+                line_complete = 1;
+                break;
+            }
+        } else if (n == 0) {
+            log_text("BGHTTP: peer closed before complete status line");
+            break;
+        } else {
+            last_recv_errno = sceNetInetGetErrno();
+            sceKernelDelayThread(10000);
+        }
     }
-    reply[received] = '\0';
-    /* Only status-line code is logged, never server response body. */
-    if (received >= 12 && !memcmp(reply, "HTTP/1.", 7) &&
+
+    if (line_complete && used >= 12 &&
+        !memcmp(reply, "HTTP/1.", 7) &&
         reply[8] == ' ' && reply[9] >= '1' && reply[9] <= '5' &&
         reply[10] >= '0' && reply[10] <= '9' &&
         reply[11] >= '0' && reply[11] <= '9') {
-        int status = (reply[9]-'0') * 100 +
-                     (reply[10]-'0') * 10 + (reply[11]-'0');
+        int status = (reply[9] - '0') * 100 +
+                     (reply[10] - '0') * 10 + (reply[11] - '0');
         log_error("BGHTTP: HTTP response status", status);
         log_text("BGHTTP: HTTP response received; reachability verified");
     } else {
-        log_text("BGHTTP: received bytes but no complete HTTP status line");
+        if (last_recv_errno)
+            log_error("BGHTTP: last receive errno", last_recv_errno);
+        log_error("BGHTTP: no complete HTTP status line; bytes", used);
     }
-    sceNetInetClose(sock);
+
+done:
+    rc = sceNetInetClose(sock);
+    if (rc < 0)
+        log_error("BGHTTP: socket close failed errno", sceNetInetGetErrno());
+    log_text("BGHTTP: probe finished");
 }
 
 static int network_thread(SceSize args, void *argp)
 {
     (void)args; (void)argp;
     preflight_started_us = sceKernelGetSystemTimeLow();
+    log_error("BGNET: session start t_us", (int)preflight_started_us);
     log_text("BGNET: user-mode network companion started");
     log_text("BGNET: autonomous 45s network preflight enabled");
     if (initialize_network() == 0 && !stop_requested) {
@@ -317,8 +458,8 @@ static int network_thread(SceSize args, void *argp)
         log_text("BGNET: external stop requested; cleanup");
     else
         log_text("BGNET: preflight failed or ended; cleanup");
-    cleanup_network();
-    log_text("BGNET: companion stopped and owned resources released");
+    int cleanup_failures = cleanup_network();
+    log_error("BGNET: cleanup sequence completed; errors", cleanup_failures);
     return 0;
 }
 
