@@ -66,6 +66,29 @@ int main(void)
     assert(bg_stream_ring_push(&ring, src, 1) == 0);
     assert(bg_stream_ring_pop(&ring, dst, BG_STREAM_RING_FRAMES) == BG_STREAM_RING_FRAMES);
     assert(bg_stream_ring_finished(&ring));
-    puts("BG-16 PCM SPSC ring tests: PASS");
+    /* BG-18: cross-module media controls must not touch PCM indexes. */
+    bg_stream_ring_init(&ring);
+    uint32_t ctrl_seq = 0, ctrl_cmd = 0;
+    assert(!bg_stream_control_request(&ring, BG_STREAM_CONTROL_NEXT));
+    ring.control_active = 1;
+    assert(!bg_stream_control_request(&ring, 0));
+    assert(!bg_stream_control_request(&ring, 4));
+    assert(bg_stream_control_request(&ring, BG_STREAM_CONTROL_NEXT));
+    assert(!bg_stream_control_request(&ring, BG_STREAM_CONTROL_PREV));
+    assert(bg_stream_control_pending(&ring, &ctrl_seq, &ctrl_cmd));
+    assert(ctrl_seq == 1 && ctrl_cmd == BG_STREAM_CONTROL_NEXT);
+    assert(bg_stream_ring_available(&ring) == 0);
+    bg_stream_control_ack(&ring, ctrl_seq);
+    assert(!bg_stream_control_pending(&ring, &ctrl_seq, &ctrl_cmd));
+    assert(bg_stream_control_request(&ring, BG_STREAM_CONTROL_PREV));
+    assert(bg_stream_control_pending(&ring, &ctrl_seq, &ctrl_cmd));
+    assert(ctrl_seq == 2 && ctrl_cmd == BG_STREAM_CONTROL_PREV);
+    bg_stream_control_ack(&ring, ctrl_seq);
+    assert(bg_stream_control_request(&ring, BG_STREAM_CONTROL_PLAY_PAUSE));
+    assert(bg_stream_control_pending(&ring, &ctrl_seq, &ctrl_cmd));
+    assert(ctrl_seq == 3 && ctrl_cmd == BG_STREAM_CONTROL_PLAY_PAUSE);
+    ring.control_active = 0;
+    assert(!bg_stream_control_request(&ring, BG_STREAM_CONTROL_NEXT));
+    puts("BG-16 PCM ring + BG-18 media mailbox tests: PASS");
     return 0;
 }
