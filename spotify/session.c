@@ -42,10 +42,17 @@ static int oauth(spotify_ctx *c, const spotify_ui_hooks *ui)
         c->web_token[0] = '\0';
         return -1;
     } else {
+#ifdef PSPOTIFY_BG_NATIVE
+        /* First-time Spotify pairing requires the standalone PSPotify UI.
+         * Never start a blocking pairing flow behind an active GAME. */
+        say(ui, "BG19: no paired native Spotify credentials");
+        return -1;
+#else
         say(ui, "Pairing with Spotify...");
         ret = spotify_oauth_device_pair(c->web_token, sizeof c->web_token,
                                         refresh, sizeof refresh,
                                         ui ? ui->pair_code : NULL);
+#endif
     }
     if (ret == SPOTIFY_OAUTH_INVALID_GRANT) {
         /* Dead refresh token: drop it so the stored blob is used without a
