@@ -90,3 +90,46 @@ int bg_stream_ring_finished(const BgStreamRing *ring)
     return bg_stream_ring_valid(ring) && ring->eos &&
            bg_stream_ring_available(ring) == 0;
 }
+
+
+/* BG-18 GAME -> USER mailbox, independent of PCM SPSC indexes.
+ * A single outstanding command is permitted so short key taps are not
+ * overwritten before they can be sent to the Spotify Desktop sender. */
+int bg_stream_control_request(BgStreamRing *ring, uint32_t command)
+{
+    if (!bg_stream_ring_valid(ring) || !ring->control_active ||
+        command < BG_STREAM_CONTROL_PLAY_PAUSE ||
+        command > BG_STREAM_CONTROL_PREV)
+        return 0;
+    if (ring->control_seq != ring->control_ack)
+        return 0;
+    ring->control_cmd = command;
+    BG_STREAM_FENCE();
+    ring->control_seq++;
+    return 1;
+}
+
+int bg_stream_control_pending(const BgStreamRing *ring,
+                              uint32_t *sequence, uint32_t *command)
+{
+    if (!bg_stream_ring_valid(ring) || !sequence || !command ||
+        !ring->control_active)
+        return 0;
+    uint32_t seq = ring->control_seq;
+    BG_STREAM_FENCE();
+    if (seq == ring->control_ack) return 0;
+    uint32_t cmd = ring->control_cmd;
+    if (cmd < BG_STREAM_CONTROL_PLAY_PAUSE ||
+        cmd > BG_STREAM_CONTROL_PREV)
+        return 0;
+    *sequence = seq;
+    *command = cmd;
+    return 1;
+}
+
+void bg_stream_control_ack(BgStreamRing *ring, uint32_t sequence)
+{
+    if (!bg_stream_ring_valid(ring)) return;
+    BG_STREAM_FENCE();
+    ring->control_ack = sequence;
+}
