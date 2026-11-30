@@ -1,4 +1,4 @@
-/* BG-14F: explicit two-flag network worker load, or legacy canary.
+/* BG-14H: network worker self-cleans; kernel loader never times out network PRX.
  * Loader never initializes networking itself; user worker owns resources.
  * Called only by the BG worker thread, not by display/input hooks.
  */
@@ -7,7 +7,6 @@
 #include <pspmodulemgr.h>
 #include <string.h>
 #include "bg_user_loader.h"
-#include "bg_pause.h"
 
 #define BG_CANARY_PATH "ms0:/seplugins/pspotify_bg/bg_user_canary.prx"
 #define BG_NETWORK_PATH "ms0:/seplugins/pspotify_bg/pspotify_bg_net.prx"
@@ -19,11 +18,6 @@ static int canary_started;
 static unsigned canary_started_us;
 static int canary_auto_stop_pending;
 static int loaded_network;
-static volatile int supervisor_cancel;
-static SceUID supervisor_thread = -1;
-static SceUID stop_guard = -1;
-static int supervisor_attempted;
-#define BG_NETWORK_LIFETIME_US 45000000u
 #define BG_CANARY_LIFETIME_US 8000000u
 
 /* No stdio dependency in kernel GAME PRX: fixed-size hex diagnostics. */
@@ -41,27 +35,6 @@ static void bgload_log_code(void (*logline)(const char *),
     logline(line);
 }
 
-static void (*supervisor_logger)(const char *);
-
-/* The audio output call can block the GAME worker. The network
- * preflight owns a separate low-priority kernel timer thread instead. */
-static int bg_network_supervisor(SceSize args, void *argp)
-{
-    (void)args; (void)argp;
-    while (!supervisor_cancel) {
-        const unsigned elapsed = (unsigned)(sceKernelGetSystemTimeLow() - canary_started_us);
-        if (elapsed >= BG_NETWORK_LIFETIME_US && !bg_pause_active())
-            break;
-        sceKernelDelayThread(100000);
-    }
-    if (!supervisor_cancel) {
-        supervisor_attempted = 1;
-        supervisor_logger("BGLOAD: independent network shutdown requested");
-        bg_user_loader_stop(supervisor_logger);
-    }
-    return 0;
-}
-
 static int flag_on(const char *path)
 {
     char ch = 0;
@@ -75,7 +48,6 @@ static int flag_on(const char *path)
 void bg_user_loader_start(void (*logline)(const char *))
 {
     if (canary_uid >= 0) return;
-    supervisor_logger = logline;
 
     const int want_canary = flag_on(BG_LOADER_ENABLE);
     const int want_network = flag_on(BG_NETWORK_ENABLE);
@@ -150,31 +122,7 @@ void bg_user_loader_start(void (*logline)(const char *))
     canary_auto_stop_pending = 1;
     if (loaded_network) {
         logline("BGLOAD: network PRX started; bounded 45s hardware preflight");
-        /* Serialize explicit GAME exit and timer-driven teardown. */
-        stop_guard = sceKernelCreateSema("bg_net_stop_guard", 0, 1, 1, NULL);
-        if (stop_guard < 0) {
-            bgload_log_code(logline, "BGLOAD: stop guard create failed", stop_guard);
-            bg_user_loader_stop(logline);
-            return;
-        }
-        supervisor_cancel = 0;
-        supervisor_attempted = 0;
-        supervisor_thread = sceKernelCreateThread(
-            "bg_net_supervisor", bg_network_supervisor, 0x39, 0x2400, 0, NULL);
-        if (supervisor_thread < 0) {
-            bgload_log_code(logline, "BGLOAD: supervisor create failed", supervisor_thread);
-            bg_user_loader_stop(logline);
-            return;
-        }
-        int run_ret = sceKernelStartThread(supervisor_thread, 0, NULL);
-        if (run_ret < 0) {
-            bgload_log_code(logline, "BGLOAD: supervisor start failed", run_ret);
-            sceKernelDeleteThread(supervisor_thread);
-            supervisor_thread = -1;
-            bg_user_loader_stop(logline);
-            return;
-        }
-        logline("BGLOAD: independent network shutdown supervisor started (45s)");
+        logline("BGLOAD: network companion self-cleans; no GAME timed unload");
     } else {
         logline("BGLOAD: user-mode canary started");
         logline("BGLOAD: scheduled canary stop/unload after 8 seconds in GAME");
@@ -183,17 +131,7 @@ void bg_user_loader_start(void (*logline)(const char *))
 
 void bg_user_loader_stop(void (*logline)(const char *))
 {
-    if (stop_guard >= 0) {
-        int ret = sceKernelWaitSema(stop_guard, 1, NULL);
-        if (ret < 0) {
-            if (logline) bgload_log_code(logline, "BGLOAD: stop guard wait failed", ret);
-            return;
-        }
-    }
-    if (canary_uid < 0) {
-        if (stop_guard >= 0) sceKernelSignalSema(stop_guard, 1);
-        return;
-    }
+    if (canary_uid < 0) return;
     if (canary_started) {
         int status = -1;
         int ret = sceKernelStopModule(canary_uid, 0, NULL, &status, NULL);
@@ -201,12 +139,10 @@ void bg_user_loader_stop(void (*logline)(const char *))
         bgload_log_code(logline, "BGLOAD: stop module status", status);
         if (ret < 0) {
             logline("BGLOAD: stop API failed; leaving module resident");
-            if (stop_guard >= 0) sceKernelSignalSema(stop_guard, 1);
             return;
         }
         if (status < 0) {
             logline("BGLOAD: stop returned negative module status; leaving module resident");
-            if (stop_guard >= 0) sceKernelSignalSema(stop_guard, 1);
             return;
         }
         canary_started = 0;
@@ -221,11 +157,10 @@ void bg_user_loader_stop(void (*logline)(const char *))
     } else {
         logline("BGLOAD: unload failed; leaving module resident");
     }
-    if (stop_guard >= 0) sceKernelSignalSema(stop_guard, 1);
 }
 
-/* Canary remains on the GAME audio worker's 8s test timer.
- * Network has an independent supervisor because audio output can block. */
+/* Only the canary is stopped during gameplay. Network worker handles
+ * its own bounded cleanup without a kernel module unload during GAME. */
 void bg_user_loader_poll(void (*logline)(const char *))
 {
     if (!canary_auto_stop_pending || canary_uid < 0 || loaded_network) return;
@@ -236,28 +171,15 @@ void bg_user_loader_poll(void (*logline)(const char *))
     bg_user_loader_stop(logline);
 }
 
-/* Called after GAME worker shutdown and from module_stop as a failsafe.
- * The supervisor cannot outlive the kernel GAME plugin's code. */
+/* The network user PRX must not be stopped/unloaded from this GAME kernel
+ * plugin while it may be processing WLAN events. Let the PSP unload GAME
+ * modules during normal process teardown instead.
+ * Canary maintains its already hardware-verified load/stop/unload behavior. */
 void bg_user_loader_shutdown(void (*logline)(const char *))
 {
-    supervisor_cancel = 1;
-    if (supervisor_thread >= 0) {
-        SceUInt timeout = 4000000;
-        int wait_ret = sceKernelWaitThreadEnd(supervisor_thread, &timeout);
-        if (wait_ret >= 0) {
-            sceKernelDeleteThread(supervisor_thread);
-            supervisor_thread = -1;
-        } else {
-            bgload_log_code(logline, "BGLOAD: supervisor join failed", wait_ret);
-            /* Do not forcibly terminate a thread during module API teardown. */
-            return;
-        }
+    if (loaded_network) {
+        logline("BGLOAD: network PRX left for GAME lifecycle; no forced unload");
+        return;
     }
-    if (loaded_network && !supervisor_attempted)
-        logline("BGLOAD: GAME shutdown before 45s network timer");
     bg_user_loader_stop(logline);
-    if (canary_uid < 0 && stop_guard >= 0) {
-        sceKernelDeleteSema(stop_guard);
-        stop_guard = -1;
-    }
 }
