@@ -1,6 +1,6 @@
 # BG-14 user-mode prototype, not included in GAME plugin build.
 TARGET = pspotify_bg_net
-OBJS = net_worker.o
+OBJS = net_worker.o stream_ring_adapter.o pcm_source_adapter.o
 BUILD_PRX = 1
 PRX_EXPORTS = exports.exp
 PSP_FW_VERSION = 500
