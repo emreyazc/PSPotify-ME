@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "../bg_stream_ring.h"
 #include "../bg_pcm_source.h"
+#include "stream_live_udp.h"
 
 PSP_MODULE_INFO("PSPotify BG Network", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
@@ -24,6 +25,7 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define ENABLE_PATH "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
 #define HTTP_PROBE_PATH "ms0:/seplugins/pspotify_bg/http-probe.txt"
 #define STREAM_DEMO_PATH "ms0:/seplugins/pspotify_bg/stream-demo.txt"
+#define STREAM_LIVE_PATH "ms0:/seplugins/pspotify_bg/stream-live.txt"
 #define STREAM_DEMO_WAV1 "ms0:/seplugins/pspotify_bg/music01.wav"
 #define STREAM_DEMO_WAV0 "ms0:/seplugins/pspotify_bg/music.wav"
 #define HTTP_HOST "one.one.one.one"
@@ -36,9 +38,13 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define WAIT_STEP_US 100000
 #define NET_PREFLIGHT_LIFETIME_US 45000000u
 static unsigned int preflight_started_us;
+static int live_connected;
 
 static int preflight_expired(void)
 {
+    /* Live audio lasts until its sender stops, the opt-in is disabled,
+     * or the GAME unloads. Retain 45s cap during initial Wi-Fi setup. */
+    if (live_connected) return 0;
     return (unsigned int)(sceKernelGetSystemTimeLow() - preflight_started_us) >=
            NET_PREFLIGHT_LIFETIME_US;
 }
@@ -562,22 +568,34 @@ static int network_thread(SceSize args, void *argp)
     preflight_started_us = sceKernelGetSystemTimeLow();
     log_error("BGNET: session start t_us", (int)preflight_started_us);
     log_text("BGNET: user-mode network companion started");
-    log_text("BGNET: autonomous 45s network preflight enabled");
-    /* The PCM bridge verification runs without initializing WLAN: no
-     * extra connectivity tests or remote endpoints are involved. */
-    if (stream_ring && flag_on(STREAM_DEMO_PATH)) {
+    int want_live = stream_ring && flag_on(STREAM_LIVE_PATH);
+    int want_demo = stream_ring && flag_on(STREAM_DEMO_PATH);
+    if (want_live && want_demo) {
+        log_text("BGSPOTIFY: both live/demo flags ON; refusing ambiguous source");
+        return 0;
+    }
+    if (want_demo) {
         stream_demo_from_wav();
         log_text("BGSTREAM: demo completed; network services not initialized");
         return 0;
     }
+    log_text(want_live ? "BGSPOTIFY: live Spotify desktop PCM mode"
+                       : "BGNET: autonomous 45s network preflight enabled");
     if (initialize_network() == 0 && !stop_requested) {
         if (connect_saved_profile() == 0 && !stop_requested) {
-            log_text("BGNET: connectivity preflight finished (no Spotify traffic)");
-            http_reachability_probe();
-            /* User-mode worker owns lifecycle; never depend on GAME
-             * kernel thread stop/unload for releasing network resources. */
-            while (!stop_requested && !preflight_expired())
-                sceKernelDelayThread(100000);
+            if (want_live) {
+                live_connected = 1;
+                log_text("BGSPOTIFY: Wi-Fi GOT_IP; starting Spotify PCM receiver");
+                bg_live_udp_receive(stream_ring, &stop_requested, log_text, log_error);
+                live_connected = 0;
+            } else {
+                log_text("BGNET: connectivity preflight finished (no Spotify traffic)");
+                http_reachability_probe();
+                /* User-mode worker owns lifecycle; never depend on GAME
+                 * kernel thread stop/unload for releasing network resources. */
+                while (!stop_requested && !preflight_expired())
+                    sceKernelDelayThread(100000);
+            }
         }
     }
     if (preflight_expired())
@@ -618,6 +636,7 @@ int module_start(SceSize args, void *argp)
             log_text("BGSTREAM: invalid USER PCM descriptor; stream disabled");
     }
     stop_requested = 0;
+    live_connected = 0;
     worker_id = sceKernelCreateThread("pspotify_bg_net", network_thread,
                                       0x32, 0x10000, PSP_THREAD_ATTR_USER, NULL);
     if (worker_id < 0) {
