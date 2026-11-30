@@ -1,23 +1,38 @@
-# BG-19 hardware trial: backup the accepted BG-18 files before install.
-# Stop GAME and PC Spotify bridge; connect PSP USB E: before running.
-# Leaves PSPotify EBOOT and spotify.cfg (credentials) untouched.
+# BG-19 hardware trial: install BOTH experimental GAME loader + native USER PRX.
+# The original verified BG-18 GAME/USER PRXs are pinned to the first
+# confirmed backup, not to the newest (possibly already BG-19) snapshot.
+# Exit PSP GAME, stop the PC bridge and connect PSP USB as E: first.
 $ErrorActionPreference = "Stop"
 $root = "D:\Projects\PSPotify-ME"
 $device = "E:\SEPLUGINS\pspotify_bg"
-$source = Join-Path $root "background\native_worker\pspotify_bg_net.prx"
-$installedUser = Join-Path $device "pspotify_bg_net.prx"
-$installedGame = Join-Path $device "pspotify_bg.prx"
+$gameSource = Join-Path $root "background\pspotify_bg.prx"
+$userSource = Join-Path $root "background\native_worker\pspotify_bg_net.prx"
+$gameDest = Join-Path $device "pspotify_bg.prx"
+$userDest = Join-Path $device "pspotify_bg_net.prx"
 $manifest = Join-Path $root "bg19_backup_latest.txt"
+# Confirmed during first BG-19 installation/rollback on 1 Dec 2026.
+$knownGood = Join-Path $root "bg19-backups\20261201_001633"
 
-if (!(Test-Path $installedUser) -or !(Test-Path $installedGame)) {
-    throw "PSP USB is not E: or BG-18 PRXs are missing. Nothing changed."
+foreach ($name in @("pspotify_bg.prx","pspotify_bg_net.prx")) {
+    if (!(Test-Path (Join-Path $knownGood $name))) {
+        throw "Verified BG-18 baseline missing: $knownGood\$name. Nothing changed."
+    }
+    if (!(Test-Path (Join-Path $device $name))) {
+        throw "PSP USB/installed PRX unavailable: $device\$name. Nothing changed."
+    }
 }
-if (!(Test-Path $source)) {
-    throw "BG-19 USER PRX missing. Build it first. Nothing changed."
+foreach ($src in @($gameSource, $userSource)) {
+    if (!(Test-Path $src)) { throw "Built BG-19 PRX missing: $src. Nothing changed." }
+}
+# Critical: only install the GAME binary compiled AFTER the new stack change.
+$loaderSource = Join-Path $root "background\bg_user_loader.c"
+if ((Get-Item $gameSource).LastWriteTimeUtc -lt (Get-Item $loaderSource).LastWriteTimeUtc) {
+    throw "GAME PRX older than modified loader code. Run .\tools\build_bg19_game.ps1 first."
 }
 if (!(Test-Path (Join-Path $device "net-loader.txt"))) {
-    throw "PSP config folder incomplete. Nothing changed."
+    throw "PSP flag directory incomplete. Nothing changed."
 }
+
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $backup = Join-Path $root "bg19-backups\$stamp"
 New-Item -ItemType Directory -Path $backup -Force | Out-Null
@@ -27,19 +42,24 @@ $flags = @(
     "http-probe.txt", "pause-game.txt", "enabled.txt",
     "user-loader.txt", "net-probe.txt"
 )
+# Snapshot the CURRENT PSP state for transaction rollback; never mistake
+# this new snapshot for the pristine BG-18 baseline.
 foreach ($name in $flags + @("pspotify_bg_net.prx", "pspotify_bg.prx")) {
     $old = Join-Path $device $name
     if (Test-Path $old) {
         Copy-Item -LiteralPath $old -Destination (Join-Path $backup $name) -ErrorAction Stop
     }
 }
-$backup | Set-Content -Path $manifest -Encoding UTF8
 
 try {
-    Copy-Item -LiteralPath $source -Destination $installedUser -Force -ErrorAction Stop
-    if ((Get-FileHash $source -Algorithm SHA256).Hash -ne (Get-FileHash $installedUser -Algorithm SHA256).Hash) {
-        throw "USER PRX checksum mismatch"
-    }
+    Copy-Item -LiteralPath $gameSource -Destination $gameDest -Force -ErrorAction Stop
+    if ((Get-FileHash $gameSource -Algorithm SHA256).Hash -ne
+        (Get-FileHash $gameDest -Algorithm SHA256).Hash) { throw "GAME PRX checksum mismatch" }
+
+    Copy-Item -LiteralPath $userSource -Destination $userDest -Force -ErrorAction Stop
+    if ((Get-FileHash $userSource -Algorithm SHA256).Hash -ne
+        (Get-FileHash $userDest -Algorithm SHA256).Hash) { throw "USER PRX checksum mismatch" }
+
     $settings = @{
         "net-loader.txt"="1"
         "net-worker-enable.txt"="1"
@@ -58,22 +78,22 @@ try {
     }
 }
 catch {
-    # Restore original USER and flag states if the transaction fails.
-    Copy-Item -LiteralPath (Join-Path $backup "pspotify_bg_net.prx") -Destination $installedUser -Force -ErrorAction Stop
-    foreach ($name in $flags) {
+    # Transaction rollback restores what was installed before this attempt.
+    foreach ($name in @("pspotify_bg.prx", "pspotify_bg_net.prx") + $flags) {
         $prior = Join-Path $backup $name
         $target = Join-Path $device $name
         if (Test-Path $prior) {
             Copy-Item -LiteralPath $prior -Destination $target -Force -ErrorAction Stop
         }
-        elseif (Test-Path $target) {
+        elseif (($flags -contains $name) -and (Test-Path $target)) {
             Remove-Item -LiteralPath $target -Force -ErrorAction Stop
         }
     }
-    throw "BG-19 setup failed. Existing BG-18 restored: $_"
+    throw "BG-19 copy/config failed; previous installed state restored: $_"
 }
-
-Write-Host "BG-19 experimental USER PRX installed (not yet hardware-validated)." -ForegroundColor Green
-Write-Host "BG-18 backup: $backup"
-Write-Host "BG-18 GAME PRX and PSPotify EBOOT unchanged."
-Write-Host "PC Spotify bridge must be stopped for native test." -ForegroundColor Yellow
+$backup | Set-Content -Path $manifest -Encoding UTF8
+Write-Host "BG-19 GAME loader (32 KiB start stack) and native USER PRX installed." -ForegroundColor Green
+Write-Host "Prior device snapshot: $backup"
+Write-Host "Verified BG-18 recovery baseline: $knownGood"
+Write-Host "PSPotify standalone EBOOT/spotify.cfg left untouched."
+Write-Host "This is NOT yet a PSP hardware runtime success." -ForegroundColor Yellow
