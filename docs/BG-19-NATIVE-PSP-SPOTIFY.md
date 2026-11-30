@@ -185,3 +185,16 @@ while PC bridge is **not** running, and normal gameplay continues.
 
 No new arbitrary LAN reachability tests are required. Compile first,
 then one carefully observed native Spotify audio test.
+
+
+## Build correction after first BG-19 attempt
+
+The first Windows launch stopped before compilation, with
+`python3: not found` from the Docker shell. No PRX was produced in that
+attempt. The user's Windows `py` command is already verified.
+
+Use the updated `tools/build_bg19_native.ps1` (commit `3b258cd`): it runs
+`py -c "from scripts.build import fetch_sources; fetch_sources()"`
+**on Windows**, then invokes CMake and make with separate Docker calls.
+The earlier combined `sh -ec` command in this document is superseded.
+Do not print a success banner unless the final make and PRX file checks pass.
