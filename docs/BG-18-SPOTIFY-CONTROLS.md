@@ -1,6 +1,6 @@
 # BG-18 — Control Spotify Desktop from PSP while GAME runs
 
-**Status: code committed; PSP hardware validation is pending.** BG-17
+**Status (30 Nov 2026): PSP-3000 HARDWARE TEST PASSED.** BG-17
 live Spotify audio playback *and* smooth Metal Slug gameplay were
 confirmed by the user on PSP-3000 / ARK-5 (30 November 2026).
 BG-18 extends that working path only in opt-in live-stream mode.
@@ -159,3 +159,25 @@ Windows sender should show \`BG-18 media control from PSP: NEXT\`,
   reinstall the game or change random PSP Wi-Fi profiles.
 - No long-session reliability or device-wide compatibility claims
   until tested on hardware.
+
+## BG-18 hardware acceptance — 30 Nov 2026
+
+The user installed both BG-18 GAME and USER PRXs, ran the Windows
+Spotify Desktop bridge, and verified **all three remote control actions**
+on PSP-3000 / ARK-5 during the in-game Spotify session:
+
+- NEXT TRACK: changed Spotify Desktop to the next song.
+- PREV TRACK: changed Spotify Desktop to the previous song.
+- PAUSE / PLAY: both pause and resume worked.
+- User reported that **all three reacted immediately** and worked smoothly.
+- Earlier BG-17 game-playback coexistence was also confirmed: Metal Slug
+  remained playable without noticeable stutter or audio interruption.
+
+The preceding BG-18 SDK compile completed for **both** PRXs, Python
+packet-framing self-test passed and **13 Python protocol tests passed**.
+This confirms the in-game GAME -> USER -> Windows media-key control
+path on physical PSP hardware. Long-session resilience, other games
+and standalone PSP Spotify decoding are separate future milestones.
+
+**Result:** BG-18 remote controls accepted for the observed hardware
+session. Do not request repetitive basic next/previous/pause tests.
