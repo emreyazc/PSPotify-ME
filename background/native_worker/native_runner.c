@@ -85,6 +85,10 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
     if (!ring || !stop || !log_text || !log_code || !bg_stream_ring_valid(ring))
         return;
     ring->control_active = 0;
+    /* Do not let the EBOOT logger write text onto a running GAME's
+     * framebuffer, including during initial config validation. */
+    log_set_echo(0);
+    log_init("ms0:/seplugins/pspotify_bg");
     if (!auth_prepared()) {
         log_text("BG19: no ready EBOOT Spotify credentials; native mode refused");
         log_text("BG19: open PSPotify EBOOT to authenticate first");
@@ -101,8 +105,6 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         return;
     }
 
-    log_set_echo(0); /* standalone EBOOT login uses debug screen; GAME must not */
-    log_init("ms0:/seplugins/pspotify_bg");
     if (http_init() < 0) {
         log_text("BG19: TLS/HTTP init failed");
         bg_stream_ring_end(ring);
