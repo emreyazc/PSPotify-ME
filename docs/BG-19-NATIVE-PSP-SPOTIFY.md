@@ -360,3 +360,24 @@ exists, install with .\tools\install_bg19_native.ps1 and test one
 manual SELECT+START+SQUARE request. The hardware result is unknown.
 Restoring with .\tools\restore_bg18.ps1 now replaces BOTH original
 BG-18 PRXs and the original flags from the pinned verified baseline.
+
+## Hardware check 3 — 0x80020001 after overriding SMOption attributes
+
+After the GAME stack patch built and both PRXs were installed, in-GAME
+sceKernelLoadModule succeeded three times. Immediately after logging
+the forced 32 KiB USER-stack start options, sceKernelStartModule
+returned 0x80020001, which denotes a generic kernel error, not
+a confirmed no-memory error. No BG-19 user worker logs followed.
+
+The previous patch changed FOUR module startup properties at once:
+stack size, memory partition, thread priority and thread attribute.
+This confounded the test. The latest fix leaves a zero-initialized
+SceKernelSMOption with size set and ONLY stacksize=32768; module
+partition, priority and attribute are inherited from the USER PRX.
+The BG-18 launch path is still unchanged.
+
+Rebuild ONLY the changed GAME PRX with tools/build_bg19_game.ps1;
+install both via tools/install_bg19_native.ps1 after the clean build.
+Use the log line `BG19: start module 32 KiB stack only; module defaults retained`
+to confirm the new GAME binary was actually installed. Native audio
+remains unverified; a successful file copy/build is not a runtime pass.
