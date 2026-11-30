@@ -1,45 +1,41 @@
-# Restore backed up BG-18 USER PRX and flags after BG-19 experiment.
-# Stop PSP GAME, enter USB mode (E:) before running.
+# Restore the verified *original* BG-18 USER+GAME PRXs and flag states.
+# Do not use a newer BG-19 installation snapshot as a BG-18 baseline.
+# Exit PSP GAME and mount PSP USB as E: first.
 $ErrorActionPreference = "Stop"
 $root = "D:\Projects\PSPotify-ME"
 $device = "E:\SEPLUGINS\pspotify_bg"
-$manifest = Join-Path $root "bg19_backup_latest.txt"
-if (!(Test-Path $manifest)) { throw "No BG-19 backup manifest on PC" }
-$backup = (Get-Content -LiteralPath $manifest -Raw).Trim()
-if (!(Test-Path (Join-Path $backup "pspotify_bg_net.prx"))) {
-    throw "BG-18 USER backup PRX missing; refusing restore"
-}
-if (!(Test-Path (Join-Path $backup "pspotify_bg.prx"))) {
-    throw "BG-18 GAME backup PRX missing; refusing restore"
-}
-if (!(Test-Path $device)) {
-    throw "PSP USB directory missing (expected E:). Nothing changed."
+# The first BG-19 installation backed up the accepted BG-18 pair.
+# Its original files were confirmed by a successful restore on Dec 1.
+$knownGood = Join-Path $root "bg19-backups\20261201_001633"
+
+if (!(Test-Path $device)) { throw "PSP USB directory missing (expected E:). Nothing changed." }
+foreach ($name in @("pspotify_bg.prx","pspotify_bg_net.prx")) {
+    if (!(Test-Path (Join-Path $knownGood $name))) {
+        throw "Verified BG-18 backup missing $name in $knownGood. Nothing changed."
+    }
+    if (!(Test-Path (Join-Path $device $name))) {
+        throw "PSP destination file missing $name; refusing incomplete rollback."
+    }
 }
 
+# Restore both files; the BG-19 stack fix changed the GAME loader as well.
+foreach ($name in @("pspotify_bg.prx","pspotify_bg_net.prx")) {
+    $source = Join-Path $knownGood $name
+    $dest = Join-Path $device $name
+    Copy-Item -LiteralPath $source -Destination $dest -Force -ErrorAction Stop
+    if ((Get-FileHash $source -Algorithm SHA256).Hash -ne
+        (Get-FileHash $dest -Algorithm SHA256).Hash) {
+        throw "Verified BG-18 PRX restore checksum mismatch ($name)"
+    }
+}
 $flags = @(
     "net-loader.txt", "net-worker-enable.txt", "stream-mode.txt",
     "stream-live.txt", "stream-demo.txt", "native-mode.txt",
     "http-probe.txt", "pause-game.txt", "enabled.txt",
     "user-loader.txt", "net-probe.txt"
 )
-# Only USER PRX was replaced by BG-19. Restore it; confirm the stored
-# GAME PRX matches the original backup without modifying the GAME copy.
-$oldGame = Join-Path $backup "pspotify_bg.prx"
-$game = Join-Path $device "pspotify_bg.prx"
-if (!(Test-Path $game) -or
-    (Get-FileHash $game -Algorithm SHA256).Hash -ne (Get-FileHash $oldGame -Algorithm SHA256).Hash) {
-    throw "GAME PRX changed after backup; do not blindly overwrite it"
-}
-
-$oldUser = Join-Path $backup "pspotify_bg_net.prx"
-$user = Join-Path $device "pspotify_bg_net.prx"
-Copy-Item -LiteralPath $oldUser -Destination $user -Force -ErrorAction Stop
-if ((Get-FileHash $oldUser -Algorithm SHA256).Hash -ne (Get-FileHash $user -Algorithm SHA256).Hash) {
-    throw "Restored USER PRX checksum mismatch"
-}
-
 foreach ($name in $flags) {
-    $prior = Join-Path $backup $name
+    $prior = Join-Path $knownGood $name
     $target = Join-Path $device $name
     if (Test-Path $prior) {
         Copy-Item -LiteralPath $prior -Destination $target -Force -ErrorAction Stop
@@ -48,5 +44,6 @@ foreach ($name in $flags) {
         Remove-Item -LiteralPath $target -Force -ErrorAction Stop
     }
 }
-Write-Host "BG-18 USER PRX and original flags restored from: $backup" -ForegroundColor Green
-Write-Host "Game PRX and PSPotify EBOOT were not altered."
+Write-Host "Verified BG-18 GAME + USER PRXs and original settings restored." -ForegroundColor Green
+Write-Host "Baseline: $knownGood"
+Write-Host "The standalone PSPotify EBOOT and Spotify credentials were not changed."
