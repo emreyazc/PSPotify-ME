@@ -45,7 +45,8 @@ static int flag_on(const char *path)
     return n == 1 && ch == '1';
 }
 
-static void bg_user_loader_start_mode(void (*logline)(const char *), int explicit_network)
+static void bg_user_loader_start_mode(void (*logline)(const char *), int explicit_network,
+                                      unsigned int args_size, const void *args_ptr)
 {
     if (canary_uid >= 0) return;
 
@@ -93,7 +94,11 @@ static void bg_user_loader_start_mode(void (*logline)(const char *), int explici
     canary_uid = uid;
     loaded_network = want_network;
     int status = -1;
-    int started = sceKernelStartModule(uid, 0, NULL, &status, NULL);
+    /* Module manager copies stream arguments before returning. GAME owns
+     * the USER-partition PCM buffer; never pass kernel-only pointers. */
+    int started = sceKernelStartModule(uid,
+        want_network && args_ptr ? (SceSize)args_size : 0,
+        want_network && args_ptr ? (void *)args_ptr : NULL, &status, NULL);
     bgload_log_code(logline, "BGLOAD: start API return", started);
     bgload_log_code(logline, "BGLOAD: start module status", status);
     if (started < 0 || status < 0) {
@@ -132,12 +137,20 @@ static void bg_user_loader_start_mode(void (*logline)(const char *), int explici
 /* Only canary may auto-start from GAME boot. Never start WLAN here. */
 void bg_user_loader_start(void (*logline)(const char *))
 {
-    bg_user_loader_start_mode(logline, 0);
+    bg_user_loader_start_mode(logline, 0, 0, NULL);
 }
 
 /* Called only on explicit in-game controller chord, from BG audio worker.
  * Dual opt-in files still required, so accidental combinations do nothing. */
 void bg_user_loader_start_network(void (*logline)(const char *))
+{
+    bg_user_loader_start_network_stream(logline, 0, NULL);
+}
+
+/* Only the manual in-game chord may launch network, including a streaming
+ * companion. The original two permission gates are still required. */
+void bg_user_loader_start_network_stream(void (*logline)(const char *),
+                                        unsigned int args_size, const void *args_ptr)
 {
     if (!flag_on(BG_NETWORK_ENABLE) || !flag_on(BG_WORKER_ENABLE)) {
         logline("BGLOAD: manual network request denied; both flags must be 1");
@@ -147,7 +160,7 @@ void bg_user_loader_start_network(void (*logline)(const char *))
         logline("BGLOAD: manual network request ignored; user PRX already loaded");
         return;
     }
-    bg_user_loader_start_mode(logline, 1);
+    bg_user_loader_start_mode(logline, 1, args_size, args_ptr);
 }
 
 void bg_user_loader_stop(void (*logline)(const char *))
