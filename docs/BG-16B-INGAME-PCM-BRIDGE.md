@@ -1,9 +1,13 @@
 # BG-16B — GAME/user PCM bridge, first end-to-end audio path
 
-**Status:** Source committed. Host-only ring tests passed in BG-16A;
-neither PSP SDK cross-build nor PSP-3000 physical hardware test has been
-performed yet. Stage B adds optional GAME and user-network PRX changes.
-Do not deploy until **both** modules compile and are backed up.
+**Status (30 Nov 2026): BG-16B built and hardware-tested on PSP-3000.**
+Both GAME and USER PRXs compiled with the PSP SDK without reported
+warnings. Both were backed up and deployed, then a single game-time
+PCM bridge test was completed. The player reported *no audible music
+interruption* during source switching or WAV fallback. This validates
+the bridge proof of concept; it does **not** yet prove a Spotify stream
+can run during the game or that all audio-driver error conditions are
+resolved.
 
 ## What has been built
 
@@ -123,3 +127,57 @@ to `0`.
   access it; it is not freed while the network module remains resident.
 - PSP firmware, module argument handoff and memory cache behavior are not
   verified until the physical test.
+
+
+## Hardware test result — BG-16B
+
+- PSP test: GAME / USER PRXs deployed with backup timestamp
+  `20261130_231022`.
+- USER log: `BGSTREAM: shared GAME PCM ring attached`, followed by
+  `BGSTREAM: USER WAV producer started (no WLAN or Spotify)`.
+- USER producer: `0x000675C0` stereo frames = **423,360** frames at
+  44,100 Hz = **9.60 seconds** of PCM delivered into the ring.
+- GAME log: `BGSTREAM: PCM ring allocated in USER partition`, followed
+  by `BGSTREAM: buffered stream selected; WAV suspended` and later
+  `BGSTREAM: producer finished; WAV fallback`.
+- User hearing test: **music never stopped** during the test.
+- AUDIO warning in the same appended `status.log`:
+  `BG: audio output failed channel=PCM code=0x800201B5` occurred after
+  WAV fallback lines. The log contains old sessions as well, so
+  exact causality is not established. Since playback was continuous,
+  treat it as a follow-up diagnostic, not proof that streaming failed.
+- Flags for network/stream demo were disabled by the user's log-reading
+  script after the test.
+
+**Acceptance:** shared-memory handoff, cross-module PCM transfer,
+stream source selection, EOS and WAV fallback demonstrated in one
+hardware session. Stable multigame compatibility and actual Spotify
+playback are still untested.
+
+## BG-17: Spotify producer integration direction
+
+Existing `spotify/player.c` already decrypts the Spotify audio file
+and turns Ogg Vorbis into PCM blocks; its `ring_push` helper currently
+ultimately calls `sceAudioSRCOutputBlocking`. But the Spotify player
+is linked to the **standalone EBOOT**, not the resident GAME/user PRXs.
+Simply passing the EBOOT's audio buffer to the GAME module will not
+work once the EBOOT has exited. The existing player also explicitly
+uses `me_dispatch` / `me_collect` on the Media Engine, which may be
+owned by the running game.
+
+Next engineering work:
+1. Refactor PCM delivery into an audio-sink interface, keeping existing
+   standalone app playback unchanged by default.
+2. Package a **user-mode** track producer that can reuse Spotify session,
+   encrypted transport and audio decoding while the game is running.
+   Audit RAM, TLS, PSPSDK imports and the game's Media Engine use.
+3. Avoid initializing or patching the ME in the running game. Explore a
+   safe software Vorbis decoder or other compatible decode path before
+   enabling this feature.
+4. Connect the producer to the proven `bg_stream_ring_push` sink, and
+   wire track change / pause controls after first genuine Spotify PCM
+   reaches GAME output.
+
+No further generic LAN HTTP probes or duplicate WAV playback tests are
+needed for the demonstrated PCM bridge. Keep all new runtime behavior
+opt-in until the actual Spotify producer and ME isolation are verified.
