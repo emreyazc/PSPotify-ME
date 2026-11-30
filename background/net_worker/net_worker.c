@@ -19,6 +19,14 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define ENABLE_PATH "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
 #define PROFILE_TIMEOUT_STEPS 150
 #define WAIT_STEP_US 100000
+#define NET_PREFLIGHT_LIFETIME_US 45000000u
+static unsigned int preflight_started_us;
+
+static int preflight_expired(void)
+{
+    return (unsigned int)(sceKernelGetSystemTimeLow() - preflight_started_us) >=
+           NET_PREFLIGHT_LIFETIME_US;
+}
 #define NET_ALREADY_LOADED ((int)0x80110801u)
 #define NET_ALREADY_INITIALIZED ((int)0x80410201u)
 
@@ -136,7 +144,7 @@ static int connect_saved_profile(void)
     }
 
     int found = 0;
-    for (int profile = 1; profile <= 10 && !stop_requested; ++profile) {
+    for (int profile = 1; profile <= 10 && !stop_requested && !preflight_expired(); ++profile) {
         if (sceUtilityCheckNetParam(profile) != 0) continue;
         ++found;
         log_error("BGNET: trying saved profile", profile);
@@ -147,7 +155,7 @@ static int connect_saved_profile(void)
         }
         /* The connection request is asynchronous; GOT_IP is success. */
         own_connection = 1;
-        for (int i = 0; i < PROFILE_TIMEOUT_STEPS && !stop_requested; ++i) {
+        for (int i = 0; i < PROFILE_TIMEOUT_STEPS && !stop_requested && !preflight_expired(); ++i) {
             state = 0;
             ret = sceNetApctlGetState(&state);
             if (ret < 0) {
@@ -175,14 +183,24 @@ static int connect_saved_profile(void)
 static int network_thread(SceSize args, void *argp)
 {
     (void)args; (void)argp;
+    preflight_started_us = sceKernelGetSystemTimeLow();
     log_text("BGNET: user-mode network companion started");
+    log_text("BGNET: autonomous 45s network preflight enabled");
     if (initialize_network() == 0 && !stop_requested) {
         if (connect_saved_profile() == 0 && !stop_requested) {
             log_text("BGNET: connectivity preflight finished (no Spotify traffic)");
-            /* Keep our connection while loaded; don't drop it immediately. */
-            while (!stop_requested) sceKernelDelayThread(100000);
+            /* User-mode worker owns lifecycle; never depend on GAME
+             * kernel thread stop/unload for releasing network resources. */
+            while (!stop_requested && !preflight_expired())
+                sceKernelDelayThread(100000);
         }
     }
+    if (preflight_expired())
+        log_text("BGNET: 45s lifetime reached; autonomous cleanup");
+    else if (stop_requested)
+        log_text("BGNET: external stop requested; cleanup");
+    else
+        log_text("BGNET: preflight failed or ended; cleanup");
     cleanup_network();
     log_text("BGNET: companion stopped and owned resources released");
     return 0;
