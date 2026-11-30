@@ -54,6 +54,17 @@ the PC side accepts each sequence only once. Single pending command in
 the ring stops rapid input from overwriting a previous unsent command.
 No control operation blocks the GAME audio loop.
 
+**Long pause reliability:** BG-18 runs the Windows UDP control listener
+in a dedicated thread so blocked WASAPI capture cannot prevent RESUME.
+The thread also transmits an authenticated 12-byte `PSH1` heartbeat
+every second from the very same UDP source port. After at least one
+authenticated audio packet, the USER PRX accepts heartbeat packets
+**only from the already authenticated audio peer** and extends the
+five-second inactivity deadline. No fake PCM is added to the ring;
+the GAME outputs normal silence-padding during pause. When the Windows
+sender exits, heartbeat ceases and the USER PRX falls back to WAV after
+the inactivity timeout.
+
 **Compatibility note:** BG-18 bumps \`BG_STREAM_RING_VERSION\` from 1 to
 **2** and changes the ring allocation size. **Both** GAME PRX
 (\`background/pspotify_bg.prx\`) and USER PRX
