@@ -13,6 +13,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <stdint.h>
+#include "../bg_stream_ring.h"
+#include "../bg_pcm_source.h"
 
 PSP_MODULE_INFO("PSPotify BG Network", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
@@ -20,6 +23,9 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define LOG_PATH "ms0:/seplugins/pspotify_bg/net-worker.log"
 #define ENABLE_PATH "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
 #define HTTP_PROBE_PATH "ms0:/seplugins/pspotify_bg/http-probe.txt"
+#define STREAM_DEMO_PATH "ms0:/seplugins/pspotify_bg/stream-demo.txt"
+#define STREAM_DEMO_WAV1 "ms0:/seplugins/pspotify_bg/music01.wav"
+#define STREAM_DEMO_WAV0 "ms0:/seplugins/pspotify_bg/music.wav"
 #define HTTP_HOST "one.one.one.one"
 #define HTTP_IPV4 0x01010101u /* 1.1.1.1, Cloudflare-owned public endpoint */
 #define HTTP_SOCKET_TIMEOUT_US 3000000u
@@ -43,6 +49,8 @@ static volatile int stop_requested;
 static SceUID worker_id = -1;
 static int own_common, own_inet_module, own_net, own_inet, own_resolver, own_apctl;
 static int own_connection;
+static BgStreamRing *stream_ring;
+static int16_t stream_pcm[BG_FRAMES * 2] __attribute__((aligned(64)));
 
 static void log_text(const char *text)
 {
@@ -507,6 +515,47 @@ done:
     log_text("BGHTTP: probe finished");
 }
 
+/* A real audio-producing pipeline verification, not Spotify or a
+ * generic HTTP reachability test. A user companion reads a known-good
+ * local PCM WAV and transfers its frames to the GAME audio channel via
+ * the cross-module ring. Deliberately opt-in, never starts Wi-Fi. */
+static void stream_demo_from_wav(void)
+{
+    if (!stream_ring || !flag_on(STREAM_DEMO_PATH)) return;
+    BgWav wav;
+    SceUID fd = bg_pcm_open(STREAM_DEMO_WAV1, &wav);
+    if (fd < 0) fd = bg_pcm_open(STREAM_DEMO_WAV0, &wav);
+    if (fd < 0) {
+        log_text("BGSTREAM: no valid PCM16/44100 WAV demo source");
+        bg_stream_ring_end(stream_ring);
+        return;
+    }
+    log_text("BGSTREAM: USER WAV producer started (no WLAN or Spotify)");
+    unsigned int started = sceKernelGetSystemTimeLow();
+    unsigned int pushed = 0;
+    while (!stop_requested && !preflight_expired() &&
+           (unsigned int)(sceKernelGetSystemTimeLow() - started) < 30000000u) {
+        int frames = bg_pcm_read(fd, &wav, stream_pcm, &stop_requested);
+        if (frames <= 0) break;
+        int sent = 0;
+        while (sent < frames && !stop_requested && !preflight_expired()) {
+            unsigned int n = bg_stream_ring_push(
+                stream_ring, stream_pcm + sent * 2, (unsigned int)(frames - sent));
+            if (n == 0) {
+                sceKernelDelayThread(10000);
+                continue;
+            }
+            sent += (int)n;
+            pushed += n;
+        }
+        if (sent < frames) break;
+    }
+    bg_pcm_close(fd);
+    bg_stream_ring_end(stream_ring);
+    log_error("BGSTREAM: PCM frames delivered to GAME ring", (int)pushed);
+    log_text("BGSTREAM: USER producer finished; EOS signaled");
+}
+
 static int network_thread(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -514,6 +563,13 @@ static int network_thread(SceSize args, void *argp)
     log_error("BGNET: session start t_us", (int)preflight_started_us);
     log_text("BGNET: user-mode network companion started");
     log_text("BGNET: autonomous 45s network preflight enabled");
+    /* The PCM bridge verification runs without initializing WLAN: no
+     * extra connectivity tests or remote endpoints are involved. */
+    if (stream_ring && flag_on(STREAM_DEMO_PATH)) {
+        stream_demo_from_wav();
+        log_text("BGSTREAM: demo completed; network services not initialized");
+        return 0;
+    }
     if (initialize_network() == 0 && !stop_requested) {
         if (connect_saved_profile() == 0 && !stop_requested) {
             log_text("BGNET: connectivity preflight finished (no Spotify traffic)");
@@ -537,8 +593,30 @@ static int network_thread(SceSize args, void *argp)
 
 int module_start(SceSize args, void *argp)
 {
-    (void)args; (void)argp;
     if (!enabled()) return 0;
+    stream_ring = NULL;
+    /* sceKernelStartModule copies args from GAME before this function.
+     * Validate descriptor and user-memory range before dereferencing. */
+    if (argp && args >= (SceSize)sizeof(BgStreamLaunch)) {
+        BgStreamLaunch launch;
+        memcpy(&launch, argp, sizeof(launch));
+        const uint32_t start = launch.ring_addr;
+        const uint32_t end = 0x0C000000u; /* top of PSP-3000 USER RAM */
+        if (launch.magic == BG_STREAM_LAUNCH_MAGIC &&
+            launch.version == BG_STREAM_RING_VERSION &&
+            launch.ring_bytes == sizeof(BgStreamRing) &&
+            start >= 0x08800000u && start <= end &&
+            launch.ring_bytes <= end - start &&
+            (start & 3u) == 0u) {
+            BgStreamRing *candidate = (BgStreamRing *)(uintptr_t)start;
+            if (bg_stream_ring_valid(candidate)) {
+                stream_ring = candidate;
+                log_text("BGSTREAM: shared GAME PCM ring attached");
+            }
+        }
+        if (!stream_ring)
+            log_text("BGSTREAM: invalid USER PCM descriptor; stream disabled");
+    }
     stop_requested = 0;
     worker_id = sceKernelCreateThread("pspotify_bg_net", network_thread,
                                       0x32, 0x10000, PSP_THREAD_ATTR_USER, NULL);
