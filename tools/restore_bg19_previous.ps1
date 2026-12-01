@@ -32,7 +32,7 @@ $flags = @(
     "net-loader.txt", "net-worker-enable.txt", "stream-mode.txt",
     "stream-live.txt", "stream-demo.txt", "native-mode.txt",
     "http-probe.txt", "pause-game.txt", "enabled.txt",
-    "user-loader.txt", "net-probe.txt"
+    "user-loader.txt", "net-probe.txt", "overlay-poll-only.txt"
 )
 
 foreach ($name in $files) {
