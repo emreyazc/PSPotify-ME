@@ -25,6 +25,20 @@
 
 PSP_MODULE_INFO("PSPotify BG Network", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
+#ifdef PSPOTIFY_BG_NATIVE
+/* BG-19 heap isolation:
+ * libcglue's auto-sized newlib heap can reserve nearly ALL remaining
+ * USER RAM on the first stdio/malloc call (usually spotify_config_load).
+ * That matched the device's 19 MiB -> 512 KiB cliff, leaving no memory
+ * for a Spotify keepalive thread or TLS. Cap the native PRX heap at
+ * 4 MiB and leave the remaining partition memory to the GAME, WLAN,
+ * per-thread stacks and other separately loaded libraries.
+ *
+ * This symbol is an official PSPSDK override. The BG-18 non-native
+ * PRX is unaffected. Never reduce the GAME memory safety guard to
+ * compensate for an unconstrained libc heap. */
+PSP_HEAP_SIZE_KB(4096);
+#endif
 
 #define LOG_PATH "ms0:/seplugins/pspotify_bg/net-worker.log"
 #define ENABLE_PATH "ms0:/seplugins/pspotify_bg/net-worker-enable.txt"
