@@ -67,16 +67,92 @@ static int read_playlist(void)
     return used;
 }
 
-static int auth_prepared(void)
+/* A Game Categories plugin can place PSPotify under a CAT_* folder.
+ * Find the original EBOOT's existing spotify.cfg without ever copying
+ * credentials, logging token contents, or modifying the EBOOT install.
+ * Only scan GAME and its immediate category subfolders; keep bounded. */
+static int auth_try_dir(const char *dir, void (*log_text)(const char *))
 {
+    char cfg_path[300], eboot_path[300];
+    SceIoStat st;
+    if (snprintf(cfg_path, sizeof cfg_path, "%s/spotify.cfg", dir) <= 0 ||
+        strlen(cfg_path) >= sizeof cfg_path - 1 ||
+        sceIoGetstat(cfg_path, &st) < 0)
+        return 0;
+    if (snprintf(eboot_path, sizeof eboot_path, "%s/EBOOT.PBP", dir) <= 0 ||
+        strlen(eboot_path) >= sizeof eboot_path - 1 ||
+        sceIoGetstat(eboot_path, &st) < 0)
+        return 0;
+
     spotify_config cfg;
-    spotify_config_set_dir(BG19_CONFIG_DIR);
-    if (spotify_config_load(&cfg) < 0) return 0;
-    if (cfg.refresh_token[0]) return 1;
-    /* Disallow first-time OAuth pairing while a GAME is running.
-     * Users sign in once using the existing, fully working PSPotify EBOOT. */
-    return cfg.blob_len > 0 &&
-           strcmp(cfg.blob_client, SPOTIFY_CLIENT_ID_KEYMASTER) == 0;
+    spotify_config_set_dir(dir);
+    if (spotify_config_load(&cfg) < 0)
+        return 0;
+    /* First-time OAuth pairing must stay in the foreground EBOOT. */
+    if (cfg.refresh_token[0] ||
+        (cfg.blob_len > 0 &&
+         strcmp(cfg.blob_client, SPOTIFY_CLIENT_ID_KEYMASTER) == 0)) {
+        log_text("BG19: paired Spotify credentials found beside EBOOT");
+        return 1;
+    }
+    log_text("BG19: spotify.cfg exists but has no compatible paired token/blob");
+    return 0;
+}
+
+static int auth_scan_game(const char *parent, int levels,
+                          void (*log_text)(const char *))
+{
+    SceUID fd = sceIoDopen(parent);
+    if (fd < 0) return 0;
+    SceIoDirent entry;
+    int visited = 0, found = 0;
+    /* Upper bound prevents a corrupt directory from trapping a GAME. */
+    while (!found && visited++ < 128) {
+        memset(&entry, 0, sizeof entry);
+        int ret = sceIoDread(fd, &entry);
+        if (ret <= 0) break;
+        if (!entry.d_name[0] ||
+            strcmp(entry.d_name, ".") == 0 ||
+            strcmp(entry.d_name, "..") == 0)
+            continue;
+        char candidate[256];
+        int n = snprintf(candidate, sizeof candidate, "%s/%s",
+                         parent, entry.d_name);
+        if (n <= 0 || (size_t)n >= sizeof candidate) continue;
+        if (auth_try_dir(candidate, log_text)) {
+            found = 1;
+            break;
+        }
+        if (levels > 1 && auth_scan_game(candidate, levels - 1, log_text)) {
+            found = 1;
+            break;
+        }
+    }
+    sceIoDclose(fd);
+    return found;
+}
+
+static int auth_prepared(void (*log_text)(const char *))
+{
+    if (auth_try_dir(BG19_CONFIG_DIR, log_text)) return 1;
+    if (auth_scan_game("ms0:/PSP/GAME", 2, log_text)) return 1;
+
+    /* Legacy root config: only if the actual file exists, and only if
+     * paired credentials are ready. No token ever enters the log. */
+    SceIoStat stat;
+    if (sceIoGetstat("ms0:/spotify.cfg", &stat) == 0) {
+        spotify_config cfg;
+        spotify_config_set_dir("ms0:");
+        if (spotify_config_load(&cfg) == 0 &&
+            (cfg.refresh_token[0] ||
+             (cfg.blob_len > 0 &&
+              strcmp(cfg.blob_client, SPOTIFY_CLIENT_ID_KEYMASTER) == 0))) {
+            log_text("BG19: paired Spotify credentials found at ms0 root");
+            return 1;
+        }
+    }
+    log_text("BG19: no compatible paired spotify.cfg under PSP/GAME or root");
+    return 0;
 }
 
 void bg_native_run(BgStreamRing *ring, volatile int *stop,
@@ -90,7 +166,7 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
      * framebuffer, including during initial config validation. */
     log_set_echo(0);
     log_init("ms0:/seplugins/pspotify_bg");
-    if (!auth_prepared()) {
+    if (!auth_prepared(log_text)) {
         log_text("BG19: no ready EBOOT Spotify credentials; native mode refused");
         log_text("BG19: open PSPotify EBOOT to authenticate first");
         bg_stream_ring_end(ring);
