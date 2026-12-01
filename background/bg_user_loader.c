@@ -21,6 +21,11 @@ static int canary_auto_stop_pending;
 static int loaded_network;
 #define BG_CANARY_LIFETIME_US 8000000u
 
+int bg_user_loader_network_active(void)
+{
+    return loaded_network && canary_uid >= 0;
+}
+
 /* No stdio dependency in kernel GAME PRX: fixed-size hex diagnostics. */
 static void bgload_log_code(void (*logline)(const char *),
                             const char *message, int value)
