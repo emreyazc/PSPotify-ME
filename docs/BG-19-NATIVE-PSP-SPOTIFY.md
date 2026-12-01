@@ -630,3 +630,37 @@ its spotify.cfg are never edited by the install or restore scripts.
 
 Compiling and installation alone are not evidence the PSP shutdown
 has been fixed. The current performance patch is hardware UNVERIFIED.
+
+## BG-19 subsequent hardware report — menus recover without power-off
+
+On PSP-3000 / Metal Slug Anthology, the newly optimized BG-19 version
+plays native Spotify audio, the standalone in-game PSPotify BG menu
+works, and its NEXT/PREV/PAUSE/RESUME controls work. Opening PSPotify
+BG on TOP of the GAME's own paused menu again caused an apparent stall.
+Unlike the previous test, the user manually dismissed the BG overlay
+with Circle, dismissed the game's menu, then reopened BG and exercised
+all music controls with no issue. No spontaneous PSP shutdown reported.
+
+This is evidence the Spotify worker, input system and recovery paths
+can remain functional after nested-menu interaction, but it does not
+prove the apparent stall has been eliminated. The GAME's own pause
+state may explain *some* apparent freezing. A plausible additional
+cost is the overlay fallback: when a game pause screen stops flipping
+frames, the kernel vblank worker repainted the complete menu at ~60 Hz.
+
+### Follow-up low-risk overlay optimization
+
+The vblank fallback now refreshes an UNCHANGED overlay at most once
+every 100 ms (10 Hz). A change of selection, controls, volume or
+show/hide marks the overlay dirty, and the next vblank repaints it
+without waiting the full 100 ms. The existing flip-hook path still
+paints every incoming GAME frame, avoiding flicker during gameplay.
+A nonblocking painter lock and fail-closed framebuffer validation
+remain unchanged. Native USER Spotify code is not modified.
+
+This is a performance hypothesis, not a confirmed fix. Rebuild GAME
+PRX only, install via paired snapshot installer, and validate in the
+same sequence; if the game runs through menus normally afterwards,
+capture status.log and net-worker.log. If a true hard hang or PSP
+power-off reappears, stop tests and restore the immediate preceding
+BG-19 snapshot via tools/restore_bg19_previous.ps1.
