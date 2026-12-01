@@ -461,3 +461,37 @@ On the next hardware test look for `BG19: paired Spotify credentials
 found beside EBOOT` (or the root variant), then the native RAM guard
 and `BG19: Spotify session authenticated on PSP (no PC)`.
 Audio output remains experimental until logged and heard.
+
+## Hardware check 6 — credentials found, native runner RAM guard
+
+After installing Game Categories config discovery and enabling ARK extra
+memory, the real PSP-3000 in Metal Slug Anthology confirmed:
+
+    BG19: USER free bytes before COMMON 0x0131A200
+    BGNET: user-mode network services initialized
+    BGNET: profile connected and GOT_IP
+    BG19: paired Spotify credentials found beside EBOOT
+    BG19: free USER memory bytes after load 0x00081B00
+    BG19: largest free USER block bytes 0x00080000
+    BG19: insufficient free USER RAM; leaving GAME untouched
+
+Confirmed actual config is `ms0:/PSP/GAME/CAT_Araclar/PSPOTIFY/spotify.cfg`,
+and the existing EBOOT signs in automatically. Native BG-19 finds the
+paired credentials but does NOT attempt Spotify authentication yet:
+its pre-TLS safety threshold is 4 MiB total / 1 MiB max block.
+Immediately before COMMON load total free USER RAM was ~19.1 MiB,
+but after Wi-Fi and credential lookup ~0.51 MiB remained (max 0.5 MiB).
+Do NOT lower the guard: native TLS/Ogg/session still need substantial RAM.
+
+New instrument-only patch in `background/net_worker/net_worker.c`
+writes `BG19MEM:` snapshots (total free + largest contiguous USER block)
+after each COMMON/INET/net/inet/resolver/apctl initialization call,
+before and after each network profile attempt and just before entering
+the native Spotify runner. It does not alter module initialization
+order or game hooks. This determines exactly where USER RAM disappears.
+
+Build USER PRX only, install via the safe paired installer and run one
+manual hardware test. For next log use at least Tail 90, then compare
+the BG19MEM stages to decide where RAM can be reclaimed without
+breaking Wi-Fi or gameplay. Do not edit EBOOT, credential config,
+the protected BG-18 restore baseline or the 4 MiB safety guard.
