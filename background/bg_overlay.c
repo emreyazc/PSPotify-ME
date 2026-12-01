@@ -134,14 +134,47 @@ static const uint8_t *rows(char c)
         if(font[i].c==c) return font[i].row;
     return font[sizeof(font)/sizeof(font[0])-1].row;
 }
-static void txt(Canvas *f,int x,int y,const char *s,uint32_t color,int scale)
+/* Glyphs are the hottest path in the display syscall. The former
+ * renderer invoked generic clipping/colour-conversion per individual
+ * glyph pixel (~thousands of rect calls on every GAME frame).
+ * Our menu uses scale 1 or 2; write each lit dot directly with a
+ * pre-converted colour. Every dot is independently bounds checked. */
+static void txt(Canvas *f, int x, int y, const char *s,
+                uint32_t color, int scale)
 {
-    for(;*s && x<450;++s,x+=6*scale){
-        const uint8_t *glyph=rows(*s);
-        for(int ry=0;ry<7;++ry)
-            for(int rx=0;rx<5;++rx)
-                if(glyph[ry]&(1u<<(4-rx)))
-                    rect(f,x+rx*scale,y+ry*scale,scale,scale,color);
+    if (scale != 1 && scale != 2) return;
+    const unsigned r = color & 255u, g = (color >> 8) & 255u;
+    const unsigned b = (color >> 16) & 255u;
+    const uint16_t color16 = cvt16(f->fmt, r, g, b);
+    for (; *s && x < 450; ++s, x += 6 * scale) {
+        const uint8_t *glyph = rows(*s);
+        for (int ry = 0; ry < 7; ++ry) {
+            const int py = y + ry * scale;
+            if (py < 0 || py + scale > 272) continue;
+            for (int rx = 0; rx < 5; ++rx) {
+                if (!(glyph[ry] & (1u << (4 - rx)))) continue;
+                const int px = x + rx * scale;
+                if (px < 0 || px + scale > 480 ||
+                    px + scale > f->stride) continue;
+                if (f->fmt == 3) {
+                    uint32_t *dst = (uint32_t *)f->p + py * f->stride + px;
+                    dst[0] = color;
+                    if (scale == 2) {
+                        dst[1] = color;
+                        dst[f->stride] = color;
+                        dst[f->stride + 1] = color;
+                    }
+                } else {
+                    uint16_t *dst = (uint16_t *)f->p + py * f->stride + px;
+                    dst[0] = color16;
+                    if (scale == 2) {
+                        dst[1] = color16;
+                        dst[f->stride] = color16;
+                        dst[f->stride + 1] = color16;
+                    }
+                }
+            }
+        }
     }
 }
 static void num(char *out,int number)
@@ -159,10 +192,16 @@ static void draw_menu(Canvas *f)
     const uint32_t green=cvt32(36,193,110), white=cvt32(232,240,239);
     const uint32_t muted=cvt32(162,181,190), selected_bg=cvt32(39,69,62);
     const int x=88,y=34,w=304,h=207;
-    rect(f,x,y,w,h,black);
+    /* Draw the whole panel ONCE. Formerly a full black fill was
+     * immediately overpainted by a 50K-pixel inner panel each frame.
+     * Four tiny border strips preserve the menu's visual framing. */
+    rect(f,x,y,w,h,panel);
+    rect(f,x,y,w,2,black);
+    rect(f,x,y+h-2,w,2,black);
+    rect(f,x,y,2,h,black);
+    rect(f,x+w-2,y,2,h,black);
     rect(f,x+2,y+2,w-4,27,green);
     txt(f,x+14,y+8,"PSPOTIFY BG MENU",black,2);
-    rect(f,x+4,y+31,w-8,h-35,panel);
     static const char* title[6]={"MUSIC","MUSIC VOL","GAME VOL","NEXT TRACK",
                                  "PREV TRACK","PAUSE / PLAY"};
     for(int r=0;r<6;++r) {
@@ -176,7 +215,7 @@ static void draw_menu(Canvas *f)
             txt(f,x+228,py,value,(r==2&&!game_hook)?muted:green,1);
         }
     }
-    if(spotify_live_active)txt(f,x+16,y+172,"SPOTIFY LIVE - PC CONTROL",green,1);
+    if(spotify_live_active)txt(f,x+16,y+172,"SPOTIFY MUSIC CONTROLS",green,1);
     else if(!game_hook)txt(f,x+16,y+172,"GAME AUDIO HOOK UNAVAILABLE",muted,1);
     else txt(f,x+16,y+172,music_paused?"PAUSED":"PLAYING",muted,1);
     txt(f,x+16,y+186,"L R TRI MENU  X ACTION",muted,1);
@@ -203,15 +242,29 @@ static int paint_buffer(void *addr, int stride, int fmt)
 /* Hook only paints; no file access or logging from the game's display call.
  * The original address is a kernel entry point, not a patched syscall stub,
  * so calling it directly does not recurse into this hook. */
+/* Drawing also runs from a vblank fallback thread. Check-and-set on
+ * a plain volatile int is not mutual exclusion: two MIPS threads can
+ * both pass !painting and overwrite the same eDRAM frame concurrently.
+ * Use a nonblocking atomic claim in either path; never wait in a GAME
+ * display syscall. */
+static int paint_claim(void)
+{
+    return __sync_bool_compare_and_swap(&painting, 0, 1);
+}
+static void paint_release(void)
+{
+    __sync_synchronize();
+    painting = 0;
+}
+
 static int bg_set_frame_buf_hook(void *top, int stride, int fmt, int sync)
 {
     last_flip_us = sceKernelGetSystemTimeLow();
     ++flip_calls;
-    if (visible && running && !painting) {
-        painting = 1;
+    if (visible && running && paint_claim()) {
         if (paint_buffer(top, stride, fmt) == 0)
             last_hook_paint_us = sceKernelGetSystemTimeLow();
-        painting = 0;
+        paint_release();
     }
     if (real_set_frame_buf)
         return real_set_frame_buf(top, stride, fmt, sync);
@@ -258,10 +311,15 @@ static int overlay_thread(SceSize args, void *argp)
          * If game threads are suspended and music/controller worker fails to
          * check in for >=3 seconds, resume GAME threads and hide the menu.
          * No filesystem or audio calls in this watchdog path. */
-        if (visible && bg_pause_active() &&
-            (unsigned)(sceKernelGetSystemTimeLow() - worker_heartbeat_us) > 3000000u) {
+        /* The audio-output call and the controller/menu loop share one
+         * GAME worker. If the audio driver stalls, the menu must not stay
+         * painted forever or keep hiding the game's buttons. This rescue
+         * also applies with native Spotify audio active (game not frozen).
+         * The normal ~23-ms audio block is nowhere near this threshold. */
+        if (visible &&
+            (unsigned)(sceKernelGetSystemTimeLow() - worker_heartbeat_us) > 2500000u) {
             visible = 0;
-            bg_pause_resume();
+            if (bg_pause_active()) bg_pause_resume();
             bg_input_guard_release();
         }
         if (!visible) {
@@ -273,12 +331,12 @@ static int overlay_thread(SceSize args, void *argp)
          * Continuously painting both paths can race the game's rendering
          * and cause overlay flicker. */
         sceDisplayWaitVblankStart();
-        if (running && visible && !painting &&
+        if (running && visible &&
             (!hook_installed ||
-             (unsigned)(sceKernelGetSystemTimeLow() - last_hook_paint_us) > 100000u)) {
-            painting = 1;
+             (unsigned)(sceKernelGetSystemTimeLow() - last_hook_paint_us) > 100000u) &&
+            paint_claim()) {
             poll_paint();
-            painting = 0;
+            paint_release();
         }
     }
     return 0;
