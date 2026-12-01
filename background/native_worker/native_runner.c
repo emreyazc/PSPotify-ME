@@ -19,6 +19,9 @@
 #include <stdlib.h>
 
 #define BG19_CONFIG_DIR "ms0:/PSP/GAME/PSPOTIFY"
+/* Hardware-confirmed PSPotify EBOOT in Game Categories Lite. Look here
+ * before scanning other folders, but retain the generic fallback. */
+#define BG19_CONFIG_CATEGORY_DIR "ms0:/PSP/GAME/CAT_Araclar/PSPOTIFY"
 #define BG19_TRACK_FILE "ms0:/seplugins/pspotify_bg/native-tracks.txt"
 #define BG19_MAX_TRACKS 20u
 #define BG19_MIN_MEMORY (4u * 1024u * 1024u)
@@ -134,6 +137,7 @@ static int auth_scan_game(const char *parent, int levels,
 
 static int auth_prepared(void (*log_text)(const char *))
 {
+    if (auth_try_dir(BG19_CONFIG_CATEGORY_DIR, log_text)) return 1;
     if (auth_try_dir(BG19_CONFIG_DIR, log_text)) return 1;
     if (auth_scan_game("ms0:/PSP/GAME", 2, log_text)) return 1;
 
@@ -166,6 +170,11 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
      * framebuffer, including during initial config validation. */
     log_set_echo(0);
     log_init("ms0:/seplugins/pspotify_bg");
+    /* The first stdio file read may initialize libcglue's heap.
+     * Measure both sides: a 4 MiB cap in net_worker.c should prevent
+     * the prior ~19 MiB -> 512 KiB collapse. */
+    log_code("BG19MEM: USER before cfg fopen", (int)sceKernelTotalFreeMemSize());
+    log_code("BG19MEM: USER largest before cfg", (int)sceKernelMaxFreeMemSize());
     if (!auth_prepared(log_text)) {
         log_text("BG19: no ready EBOOT Spotify credentials; native mode refused");
         log_text("BG19: open PSPotify EBOOT to authenticate first");
@@ -173,9 +182,12 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         return;
     }
 
-    /* Log how much USER memory remains *after* the native PRX has
-     * loaded. This differentiates loader failure from the later safety
-     * guard and avoids speculative increases to GAME memory pressure. */
+    log_code("BG19MEM: USER after cfg fopen", (int)sceKernelTotalFreeMemSize());
+    log_code("BG19MEM: USER largest after cfg", (int)sceKernelMaxFreeMemSize());
+
+    /* This measures remaining USER partition headroom *after* Wi-Fi
+     * initialization and credential lookup/heap initialization.
+     * The 4 MiB guard still applies before any Spotify TLS work. */
     const unsigned int free_bytes = (unsigned int)sceKernelTotalFreeMemSize();
     const unsigned int max_block = (unsigned int)sceKernelMaxFreeMemSize();
     log_code("BG19: free USER memory bytes after load", (int)free_bytes);
@@ -188,12 +200,17 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
 
     /* The EBOOT has its own libc heap; a dynamically loaded USER PRX
      * may not. Check basic allocator readiness before BearSSL needs it. */
-    void *heap_probe = malloc(65536u);
+    /* Make the probe observable to the -Os compiler, which is otherwise
+     * permitted to remove a no-op malloc/free pair. Touch both ends of
+     * the allocation and then return it to the fixed-size heap. */
+    void *volatile heap_probe = malloc(65536u);
     if (!heap_probe) {
         log_text("BG19: USER PRX allocator not ready; aborting before Spotify TLS");
         bg_stream_ring_end(ring);
         return;
     }
+    ((volatile unsigned char *)heap_probe)[0] = 0;
+    ((volatile unsigned char *)heap_probe)[65535] = 0;
     free(heap_probe);
 
     if (http_init() < 0) {
