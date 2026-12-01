@@ -48,7 +48,7 @@ $flags = @(
     "net-loader.txt", "net-worker-enable.txt", "stream-mode.txt",
     "stream-live.txt", "stream-demo.txt", "native-mode.txt",
     "http-probe.txt", "pause-game.txt", "enabled.txt",
-    "user-loader.txt", "net-probe.txt"
+    "user-loader.txt", "net-probe.txt", "overlay-poll-only.txt"
 )
 # Snapshot the CURRENT PSP state for transaction rollback; never mistake
 # this new snapshot for the pristine BG-18 baseline.
