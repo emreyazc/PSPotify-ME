@@ -381,3 +381,45 @@ install both via tools/install_bg19_native.ps1 after the clean build.
 Use the log line `BG19: start module 32 KiB stack only; module defaults retained`
 to confirm the new GAME binary was actually installed. Native audio
 remains unverified; a successful file copy/build is not a runtime pass.
+
+## Hardware check 4 — BG-19 starts successfully, network COMMON load fails
+
+On PSP-3000 Metal Slug Anthology, GAME `status.log` now shows the
+32-KiB-start-stack-only fix succeeded: positive `load API return`,
+positive `start API return`, start status `0x00000000`, and
+`BGLOAD: network PRX started`. The initial loader errors are solved.
+
+`net-worker.log` then shows `BG19: native PSP Spotify mode, no Windows
+sender`, immediately followed by `BGNET: common load failed
+0x800208D9` and orderly cleanup. This is a **sceUtilityLoadNetModule**
+failure for `PSP_NET_MODULE_COMMON`; Wi-Fi profile selection, native
+Spotify authentication, decode and audio have NOT been reached.
+Older BG-18 live-mode successful Wi-Fi/PC messages are historic.
+
+The known PSP SDK sequence COMMON -> INET -> sceNetInit is intact.
+The precise interpretation of the firmware's 0x800208D9 result is not
+verified. The larger native USER PRX may have crowded or fragmented
+the GAME's USER RAM, preventing utility-module allocation; we must
+measure before making further speculative changes.
+
+New `background/net_worker/net_worker.c` diagnostic logs the total
+and largest contiguous free USER RAM in hex immediately before
+attempting COMMON, only when native-mode.txt is ON.
+The measurements are logged to the existing net-worker.log as:
+
+    BG19: USER free bytes before COMMON 0x........
+    BG19: USER largest free block before COMMON 0x........
+
+Rebuild only BG-19 native USER PRX (not GAME) and install the two
+already validated artifacts using:
+
+    cd D:\Projects\PSPotify-ME
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_native.ps1
+    .\tools\install_bg19_native.ps1
+
+Then run one manual GAME test and inspect the NEW log tail for both
+memory metrics and the following load result. Consider slimming native
+STATIC/BSS or network/bootstrap order only after seeing the numbers.
+Do not alter the PSP's saved Wi-Fi profiles, EBOOT credentials or
+BG-18 recovery baseline for this diagnostic.
