@@ -24,10 +24,18 @@ foreach ($name in @("pspotify_bg.prx","pspotify_bg_net.prx")) {
 foreach ($src in @($gameSource, $userSource)) {
     if (!(Test-Path $src)) { throw "Built BG-19 PRX missing: $src. Nothing changed." }
 }
-# Critical: only install the GAME binary compiled AFTER the new stack change.
-$loaderSource = Join-Path $root "background\bg_user_loader.c"
-if ((Get-Item $gameSource).LastWriteTimeUtc -lt (Get-Item $loaderSource).LastWriteTimeUtc) {
-    throw "GAME PRX older than modified loader code. Run .\tools\build_bg19_game.ps1 first."
+# Never install an old GAME PRX after changing ANY of the display,
+# controller, audio, pause, stream or module-loader sources. Checking only
+# bg_user_loader.c missed menu crash fixes in bg_overlay.c and pspotify_bg.c.
+$gameSourceTime = (Get-Item $gameSource).LastWriteTimeUtc
+$gameInputs = Get-ChildItem -LiteralPath (Join-Path $root "background") -File |
+    Where-Object { $_.Extension -in @(".c", ".h", ".S") }
+$staleGameInputs = @($gameInputs | Where-Object {
+    $_.LastWriteTimeUtc -gt $gameSourceTime
+})
+if ($staleGameInputs.Count -gt 0) {
+    $names = ($staleGameInputs | Select-Object -ExpandProperty Name) -join ", "
+    throw "GAME PRX is older than source: $names. Run .\tools\build_bg19_game.ps1 first."
 }
 if (!(Test-Path (Join-Path $device "net-loader.txt"))) {
     throw "PSP flag directory incomplete. Nothing changed."
