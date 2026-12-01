@@ -11,4 +11,7 @@ void bg_user_loader_stop(void (*logline)(const char *));
 void bg_user_loader_poll(void (*logline)(const char *));
 /* Canary shutdown only; leave network PRX to normal GAME teardown. */
 void bg_user_loader_shutdown(void (*logline)(const char *));
+/* 1 while the in-GAME network USER PRX is loaded. The GAME menu must
+ * not suspend all user threads while it owns an active Spotify session. */
+int bg_user_loader_network_active(void);
 #endif
