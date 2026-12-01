@@ -541,3 +541,92 @@ Spotify music remains unverified until the USER and GAME logs plus
 actual audible gameplay confirm it. ARK extra memory must stay ON
 for these current GAME+native tests; stock/24-MiB behavior was not
 changed. Do not touch EBOOT/spotify.cfg or the proven BG-18 baseline.
+
+## Hardware milestone and menu crash — BG-19 native PCM AUDIBLE
+
+PSP-3000 / ARK-5 / Metal Slug Anthology hardware confirmed BG-19
+Spotify audio is genuinely AUDIBLE from the handheld during gameplay.
+Before the crash, the logs already showed direct login via the
+foreground PSPotify's existing OAuth/blob config, 20 liked tracks,
+and native Vorbis PCM pushed to GAME ring. This validates the native
+Spotify Wi-Fi/auth/decrypt/decode/GAME audio route without a PC sender.
+
+**Regression under investigation:** With Spotify music still playing,
+the user entered the game's own menu, then opened the PSPotify BG
+overlay (L+R+Triangle). There was a stall, followed by PSP shutdown.
+Cause is NOT yet confirmed by a crash dump/log. Avoid attributing this
+definitively to one hook, memory error or emulator condition. Protect
+the newly confirmed audio behavior. First known-working audio commit
+before display stabilization changes: `65ac4494b6798627d07265ef9c19137afdd1aa72`.
+
+### GAME-only overlay/performance changes
+
+- The overlay text renderer no longer calls a general clipped rectangle
+  routine for each font pixel. It writes PSP 16/32-bit eDRAM dots directly
+  with colour conversion once per text segment, scale 1 or 2, strict
+  framebuffer bounds checks.
+- The menu no longer fills the 304x207 region black and then paints
+  almost all of it again. One panel fill + four narrow border strips
+  retain the layout while reducing frame writes.
+- The incoming-framebuffer syscall hook and the vblank painter acquire
+  a nonblocking kernel interrupt-protected paint flag. Only the flag
+  update masks interrupts for a few instructions; painting NEVER does.
+  There is no spin wait inside a GAME display syscall.
+- An independent overlay watchdog hides the overlay, restores game
+  input capture and resumes opted-in paused threads if the GAME audio
+  worker stops heartbeating for 2.5 seconds (e.g. a blocked audio call).
+- The in-GAME menu no longer suspends user threads while the Spotify
+  network companion is loaded, even when the music toggle is OFF;
+  otherwise TLS/WLAN workers could be suspended under active locks.
+- The menu status string now applies equally to direct-native and PC
+  streaming, rather than incorrectly saying PC in native mode.
+
+### Optional low-risk diagnostic fallback
+
+Create ASCII `ms0:/seplugins/pspotify_bg/overlay-poll-only.txt` with
+`1` to skip only the GAME sceDisplaySetFrameBuf syscall painting hook.
+The overlay then draws via vblank polling only; it may flicker, but
+it can help isolate a title-specific display-hook lockup if the default
+optimized path still crashes. Missing file or `0` keeps the default
+hook. Restart the game after changing the option. Neither mode freezes
+native Spotify; `pause-game.txt` should remain `0`.
+
+### Build / installation / rollback
+
+Only GAME source has changed in this fix. Leave the already working
+native USER PRX exactly as built; rebuild GAME, then install both
+validated artifacts via the checksum-verifying paired installer:
+
+    cd D:\Projects\PSPotify-ME
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_game.ps1
+    .\tools\install_bg19_native.ps1
+
+The installer now rejects a GAME binary older than ANY root background
+C/header/assembly source, rather than checking bg_user_loader.c only.
+Before overwriting PSP PRXs, it snapshots the current working native
+audio GAME+USER pair and flags in bg19-backups; it records the path in
+`bg19_backup_latest.txt`. If the new overlay is unstable, after
+exiting GAME and reconnecting USB as E:, run:
+
+    .\tools\restore_bg19_previous.ps1
+
+This returns to the **previous installed native-audio pair**, rather
+than the much older BG-18 recovery baseline. The PSPotify EBOOT and
+its spotify.cfg are never edited by the install or restore scripts.
+
+### PSP-3000 validation
+
+1. Confirm normal gameplay and native Spotify audio without opening
+   the overlay. Do not repeat native sign-in if audio is already there.
+2. Open the BG menu during normal gameplay, close it using Circle;
+   confirm game input/audio resume. Retry two or three times.
+3. Use GAME's own pause/menu screen first, then open/close BG menu.
+   This precisely reproduces the reported crash trigger.
+4. In BG overlay exercise next, previous and pause/play once each.
+5. If another stall/power off occurs: stop further trials, restore
+   prior BG19 snapshot and read `status.log` and `net-worker.log`
+   (last 50 lines) on USB. A power-off may leave logs incomplete.
+
+Compiling and installation alone are not evidence the PSP shutdown
+has been fixed. The current performance patch is hardware UNVERIFIED.
