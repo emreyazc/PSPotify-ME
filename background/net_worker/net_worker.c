@@ -98,6 +98,21 @@ static int flag_on(const char *path)
 
 static int enabled(void) { return flag_on(ENABLE_PATH); }
 
+#ifdef PSPOTIFY_BG_NATIVE
+/* BG-19: track unexpected memory loss across successive WLAN setup calls.
+ * Log-only and native-only: no memory allocation, timing, or ownership changes.
+ * Never write credentials to the diagnostic log. */
+static void bg19_memory_stage(const char *stage)
+{
+    if (!flag_on(STREAM_NATIVE_PATH)) return;
+    log_text(stage);
+    log_error("BG19MEM: total USER free",
+              (int)sceKernelTotalFreeMemSize());
+    log_error("BG19MEM: largest USER block",
+              (int)sceKernelMaxFreeMemSize());
+}
+#endif
+
 /* This companion is the only owner of anything it successfully creates.
  * Inherited/previously initialized services are never terminated. */
 static int initialize_network(void)
@@ -119,26 +134,44 @@ static int initialize_network(void)
     int ret = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
     if (ret == 0) own_common = 1;
     else if (ret != NET_ALREADY_LOADED) { log_error("BGNET: common load failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after utility COMMON");
+#endif
 
     ret = sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
     if (ret == 0) own_inet_module = 1;
     else if (ret != NET_ALREADY_LOADED) { log_error("BGNET: inet module load failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after utility INET");
+#endif
 
     ret = sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000);
     if (ret == 0) own_net = 1;
     else if (ret != NET_ALREADY_INITIALIZED) { log_error("BGNET: net init failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after sceNetInit");
+#endif
 
     ret = sceNetInetInit();
     if (ret == 0) own_inet = 1;
     else if (ret != NET_ALREADY_INITIALIZED) { log_error("BGNET: inet init failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after sceNetInetInit");
+#endif
 
     ret = sceNetResolverInit();
     if (ret == 0) own_resolver = 1;
     else if (ret != NET_ALREADY_INITIALIZED) { log_error("BGNET: resolver init failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after sceNetResolverInit");
+#endif
 
     ret = sceNetApctlInit(0x1800, 0x30);
     if (ret == 0) own_apctl = 1;
     else if (ret != NET_ALREADY_INITIALIZED) { log_error("BGNET: apctl init failed", ret); return -1; }
+#ifdef PSPOTIFY_BG_NATIVE
+    bg19_memory_stage("BG19MEM: after sceNetApctlInit");
+#endif
 
     log_text("BGNET: user-mode network services initialized");
     return 0;
@@ -294,6 +327,9 @@ static int connect_saved_profile(void)
         if (sceUtilityCheckNetParam(profile) != 0) continue;
         ++found;
         log_error("BGNET: trying saved profile", profile);
+#ifdef PSPOTIFY_BG_NATIVE
+        bg19_memory_stage("BG19MEM: before profile connect");
+#endif
         int ret = sceNetApctlConnect(profile);
         if (ret < 0) {
             log_error("BGNET: profile connect request failed", ret);
@@ -311,6 +347,9 @@ static int connect_saved_profile(void)
             if (state == PSP_NET_APCTL_STATE_GOT_IP) {
                 log_text("BGNET: profile connected and GOT_IP");
                 log_connected_network(profile);
+#ifdef PSPOTIFY_BG_NATIVE
+                bg19_memory_stage("BG19MEM: after profile GOT_IP");
+#endif
                 return 0;
             }
             sceKernelDelayThread(WAIT_STEP_US);
@@ -320,6 +359,9 @@ static int connect_saved_profile(void)
             log_error("BGNET: profile disconnect error", disconnect_ret);
         own_connection = 0;
         log_text("BGNET: profile timed out or failed; trying next");
+#ifdef PSPOTIFY_BG_NATIVE
+        bg19_memory_stage("BG19MEM: after profile timeout");
+#endif
         sceKernelDelayThread(250000);
     }
     if (!found) log_text("BGNET: no saved infrastructure profiles");
@@ -627,6 +669,7 @@ static int network_thread(SceSize args, void *argp)
             if (want_native) {
                 live_connected = 1;
                 log_text("BG19: saved Wi-Fi connected; native Spotify session starting");
+                bg19_memory_stage("BG19MEM: entering native Spotify runner");
                 bg_native_run(stream_ring, &stop_requested, log_text, log_error);
                 live_connected = 0;
             } else
