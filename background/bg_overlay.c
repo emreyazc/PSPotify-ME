@@ -14,6 +14,7 @@
  */
 #include <pspkernel.h>
 #include <pspdisplay.h>
+#include <pspiofilemgr.h>
 #include <pspsdk.h>
 #include <pspthreadman.h>
 #include <pspintrman.h>
@@ -89,6 +90,21 @@ static volatile unsigned last_flip_us;
 static volatile unsigned last_hook_paint_us;
 static volatile int hook_installed;
 static volatile unsigned worker_heartbeat_us;
+
+/* Optional diagnostic fallback after a GAME-specific display-hook crash.
+ * ASCII "1" disables *only* the sceDisplaySetFrameBuf syscall hook.
+ * Poll at vblank instead; UI may flicker but no game display syscall
+ * performs software menu painting. Read once at game startup. */
+#define BG_OVERLAY_POLL_ONLY "ms0:/seplugins/pspotify_bg/overlay-poll-only.txt"
+static int poll_only_requested(void)
+{
+    SceUID fd = sceIoOpen(BG_OVERLAY_POLL_ONLY, PSP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char c = 0;
+    int n = sceIoRead(fd, &c, 1);
+    sceIoClose(fd);
+    return n == 1 && c == '1';
+}
 
 static uint32_t cvt32(unsigned r, unsigned g, unsigned b)
 {
@@ -358,8 +374,10 @@ int bg_overlay_start(void)
     last_flip_us = 0;
     last_hook_paint_us = 0;
     worker_heartbeat_us = sceKernelGetSystemTimeLow();
-    /* No hook is added if the CFW cannot find the official display export. */
-    install_flip_hook();
+    /* Default: fast incoming-framebuffer hook. For problem titles the
+     * explicit poll-only switch avoids all GAME display syscall painting. */
+    if (!poll_only_requested())
+        install_flip_hook();
     draw_thread = sceKernelCreateThread("bg_menu_draw", overlay_thread,
                                          0x32, 0x2000, 0, 0);
     if (draw_thread < 0) {
