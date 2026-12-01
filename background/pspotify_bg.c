@@ -309,10 +309,13 @@ static int bg_controls(int *enabled, int *paused, int *row, int *at,
         if (show) {
             /* Pause real user GAME threads, never the kernel BG worker,
              * audio driver, controller reader or menu painter. */
-            /* A frozen game may hold locks needed by audio output and WAV
-             * I/O. Never freeze when our music stream is already in use. */
-            if (*enabled || audio_in_use) {
-                bg_log("BG: live overlay while music/audio channel is active");
+            /* A frozen game may hold locks needed by audio output,
+             * Memory Stick, network and Spotify TLS. Never suspend user
+             * threads while our USER network PRX is loaded, even if the
+             * GAME music switch is OFF. Its worker must keep processing
+             * socket events or the system can deadlock on menu open. */
+            if (*enabled || audio_in_use || bg_user_loader_network_active()) {
+                bg_log("BG: live overlay; audio/network threads left running");
             } else {
                 int count = bg_pause_game();
                 if (count < 0) bg_log("BG: game pause failed; live menu");
@@ -458,9 +461,9 @@ static int bg_main_thread(SceSize args, void *argp)
         const int paused_before = paused;
         const int command = bg_controls(&enabled,&paused,&row,&at,
                                         channel >= 0 || use_src || wav_fd >= 0);
-        /* Only while real BG-18 Spotify PCM is active do menu NEXT/PREV
-         * and PAUSE/PLAY control the Windows Spotify source. Otherwise,
-         * preserve BG-14I WAV navigation and local pause behavior.
+        /* While the PC LIVE or native BG-19 PCM ring is active,
+         * menu NEXT/PREV/PAUSE route through the nonblocking mailbox
+         * to the current USER producer. Otherwise preserve WAV controls.
          * GAME makes no networking calls or synchronous waits. */
         BgStreamRing *control_ring = bg_stream_bridge_ring();
         int remote_command = 0;
@@ -470,7 +473,7 @@ static int bg_main_thread(SceSize args, void *argp)
                              command == -1 ? BG_STREAM_CONTROL_PREV :
                              BG_STREAM_CONTROL_PLAY_PAUSE;
             if (bg_stream_control_request(control_ring, media))
-                bg_log("BGCTRL: media control queued for Spotify PC");
+                bg_log("BGCTRL: media control queued for Spotify worker");
             else
                 bg_log("BGCTRL: previous media control pending; tap ignored");
             if (command == 2) paused = paused_before;
