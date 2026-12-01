@@ -495,3 +495,49 @@ manual hardware test. For next log use at least Tail 90, then compare
 the BG19MEM stages to decide where RAM can be reclaimed without
 breaking Wi-Fi or gameplay. Do not edit EBOOT, credential config,
 the protected BG-18 restore baseline or the 4 MiB safety guard.
+
+## BG-19 heap optimization — prevent a hidden 19 MiB newlib reservation
+
+Based on PSP-3000 logs, before native Spotify credentials were checked,
+the GAME/native network worker reported `0x0131A200` (~19.1 MiB) free
+USER partition memory. Immediately after `spotify_config_load` found
+the paired credential file, free memory fell to `0x00081B00` (~0.51 MiB),
+and the existing 4 MiB safety guard correctly refused Spotify TLS.
+
+PSPSDK libcglue's default dynamic heap can reserve nearly the entire
+remaining USER partition at the first stdio/malloc operation, leaving
+only its ~512 KiB external-allocation threshold. This is consistent
+with the measured cliff but must be confirmed by new hardware logs.
+The native USER PRX alone now explicitly declares:
+
+    PSP_HEAP_SIZE_KB(4096);
+
+This caps libcglue's native background PRX heap at 4 MiB, leaving
+partition headroom for the GAME, PSP networking and additional threads.
+It does NOT reduce Spotify's algorithmic audio/TLS buffer safety
+requirements or relax BG19_MIN_MEMORY. The separate BG-18 build does
+not see the native-only declaration.
+
+`native_runner.c` now logs `BG19MEM: USER before cfg fopen` and
+`BG19MEM: USER after cfg fopen`, with corresponding largest-block
+readings. The 65,536-byte allocator probe is marked volatile and
+touches both ends so it cannot be optimized away by -Os. The known
+`ms0:/PSP/GAME/CAT_Araclar/PSPOTIFY` EBOOT directory is checked
+before scanning, but the generic fallback is retained. Credentials
+are never copied or logged.
+
+Build USER PRX only and install with the paired safe installer:
+
+    cd D:\Projects\PSPotify-ME
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_native.ps1
+    .\tools\install_bg19_native.ps1
+
+On-device success criteria: new before/after credential readings
+show no ~19 MiB -> 0.5 MiB collapse, and then either the native
+session reaches `BG19: starting original PSPotify Spotify session`
+or reports a specific downstream TLS/auth/allocator failure.
+Spotify music remains unverified until the USER and GAME logs plus
+actual audible gameplay confirm it. ARK extra memory must stay ON
+for these current GAME+native tests; stock/24-MiB behavior was not
+changed. Do not touch EBOOT/spotify.cfg or the proven BG-18 baseline.
