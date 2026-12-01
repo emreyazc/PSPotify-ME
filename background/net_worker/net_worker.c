@@ -2,6 +2,7 @@
  * user-mode network worker. No Spotify credentials, TLS or GAME hooks.
  */
 #include <pspkernel.h>
+#include <pspsysmem.h>
 #include <pspiofilemgr.h>
 #include <pspnet.h>
 #include <pspnet_inet.h>
@@ -101,6 +102,20 @@ static int enabled(void) { return flag_on(ENABLE_PATH); }
  * Inherited/previously initialized services are never terminated. */
 static int initialize_network(void)
 {
+#ifdef PSPOTIFY_BG_NATIVE
+    /* BG-19 hardware #4: native PRX now loads/starts successfully, but
+     * PSP_NET_MODULE_COMMON returns 0x800208D9 inside a running GAME.
+     * Record the two USER RAM metrics before allocating any network PRX.
+     * The code previously logged memory only after Wi-Fi connection, so
+     * it never reached that diagnostic. Do not infer error semantics
+     * from a single undocumented firmware code. No credentials logged. */
+    if (flag_on(STREAM_NATIVE_PATH)) {
+        log_error("BG19: USER free bytes before COMMON",
+                  (int)sceKernelTotalFreeMemSize());
+        log_error("BG19: USER largest free block before COMMON",
+                  (int)sceKernelMaxFreeMemSize());
+    }
+#endif
     int ret = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
     if (ret == 0) own_common = 1;
     else if (ret != NET_ALREADY_LOADED) { log_error("BGNET: common load failed", ret); return -1; }
