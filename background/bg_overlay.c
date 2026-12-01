@@ -16,6 +16,7 @@
 #include <pspdisplay.h>
 #include <pspsdk.h>
 #include <pspthreadman.h>
+#include <pspintrman.h>
 #include <stdint.h>
 #include "bg_overlay.h"
 #include "bg_pause.h"
@@ -242,19 +243,24 @@ static int paint_buffer(void *addr, int stride, int fmt)
 /* Hook only paints; no file access or logging from the game's display call.
  * The original address is a kernel entry point, not a patched syscall stub,
  * so calling it directly does not recurse into this hook. */
-/* Drawing also runs from a vblank fallback thread. Check-and-set on
- * a plain volatile int is not mutual exclusion: two MIPS threads can
- * both pass !painting and overwrite the same eDRAM frame concurrently.
- * Use a nonblocking atomic claim in either path; never wait in a GAME
- * display syscall. */
+/* Drawing runs from both a GAME syscall and a vblank fallback.
+ * A plain !painting check races. Use a tiny kernel interrupt-masked
+ * region ONLY to claim/release the flag, NEVER around eDRAM drawing.
+ * This is safe on Allegrex regardless of LL/SC compiler support and
+ * never blocks waiting for another painter in a display syscall. */
 static int paint_claim(void)
 {
-    return __sync_bool_compare_and_swap(&painting, 0, 1);
+    unsigned int intr = sceKernelCpuSuspendIntr();
+    const int acquired = !painting;
+    if (acquired) painting = 1;
+    sceKernelCpuResumeIntr(intr);
+    return acquired;
 }
 static void paint_release(void)
 {
-    __sync_synchronize();
+    unsigned int intr = sceKernelCpuSuspendIntr();
     painting = 0;
+    sceKernelCpuResumeIntr(intr);
 }
 
 static int bg_set_frame_buf_hook(void *top, int stride, int fmt, int sync)
