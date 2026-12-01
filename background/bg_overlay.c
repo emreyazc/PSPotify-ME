@@ -90,6 +90,15 @@ static volatile unsigned last_flip_us;
 static volatile unsigned last_hook_paint_us;
 static volatile int hook_installed;
 static volatile unsigned worker_heartbeat_us;
+/* Fallback is only needed when the GAME stops presenting frames (common
+ * in its own pause menu). Repainting the entire 304x207 panel every vblank
+ * contends with the Spotify decoder for memory bandwidth and CPU.
+ * Changes to our menu state always cause a prompt refresh; unchanged
+ * frames are capped to a modest interval instead. */
+#define BG_OVERLAY_POLL_REFRESH_US 100000u
+static volatile unsigned state_revision;
+static unsigned last_poll_revision;
+static unsigned last_poll_paint_us;
 
 /* Optional diagnostic fallback after a GAME-specific display-hook crash.
  * ASCII "1" disables *only* the sceDisplaySetFrameBuf syscall hook.
@@ -353,11 +362,18 @@ static int overlay_thread(SceSize args, void *argp)
          * Continuously painting both paths can race the game's rendering
          * and cause overlay flicker. */
         sceDisplayWaitVblankStart();
+        const unsigned now = sceKernelGetSystemTimeLow();
+        const unsigned revision = state_revision;
         if (running && visible &&
             (!hook_installed ||
-             (unsigned)(sceKernelGetSystemTimeLow() - last_hook_paint_us) > 100000u) &&
+             (unsigned)(now - last_hook_paint_us) > 100000u) &&
+            (revision != last_poll_revision ||
+             (unsigned)(now - last_poll_paint_us) >= BG_OVERLAY_POLL_REFRESH_US) &&
             paint_claim()) {
-            poll_paint();
+            if (poll_paint() == 0) {
+                last_poll_paint_us = sceKernelGetSystemTimeLow();
+                last_poll_revision = revision;
+            }
             paint_release();
         }
     }
@@ -373,6 +389,9 @@ int bg_overlay_start(void)
     hook_installed = 0;
     last_flip_us = 0;
     last_hook_paint_us = 0;
+    last_poll_paint_us = 0;
+    last_poll_revision = 0;
+    state_revision = 1;
     worker_heartbeat_us = sceKernelGetSystemTimeLow();
     /* Default: fast incoming-framebuffer hook. For problem titles the
      * explicit poll-only switch avoids all GAME display syscall painting. */
@@ -434,15 +453,22 @@ void bg_overlay_heartbeat(void)
 }
 void bg_overlay_show(int show)
 {
-    if (show && !visible)
+    if (show && !visible) {
         last_hook_paint_us = 0; /* Allow fallback until first successful hook paint. */
+        last_poll_paint_us = 0; /* Draw immediately on first vblank. */
+        ++state_revision;
+    }
     visible = show;
 }
 int bg_overlay_visible(void){return visible;}
 void bg_overlay_state(int active,int mvol,int gvol,int hooks,int paused,int row,int track,int spotify_live)
 {
+    if (music_active != active || music_volume != mvol ||
+        game_volume != gvol || game_hook != hooks ||
+        music_paused != paused || selected != row ||
+        track_idx != track || spotify_live_active != spotify_live)
+        ++state_revision;
     music_active=active;music_volume=mvol;game_volume=gvol;
     game_hook=hooks;music_paused=paused;selected=row;track_idx=track;
     spotify_live_active=spotify_live;
-    (void)track_idx;
 }
