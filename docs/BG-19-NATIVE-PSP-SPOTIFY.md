@@ -423,3 +423,41 @@ memory metrics and the following load result. Consider slimming native
 STATIC/BSS or network/bootstrap order only after seeing the numbers.
 Do not alter the PSP's saved Wi-Fi profiles, EBOOT credentials or
 BG-18 recovery baseline for this diagnostic.
+
+## Hardware check 5 — Extra memory enables Wi-Fi; paired cfg not detected
+
+With ARK-5 extra user memory enabled, PSP-3000 GAME reports:
+
+    BG19: USER free bytes before COMMON 0x0131A600
+    BG19: USER largest free block before COMMON 0x01311300
+    BGNET: user-mode network services initialized
+    BGNET: profile connected and GOT_IP
+    BG19: saved Wi-Fi connected; native Spotify session starting
+    BG19: no ready EBOOT Spotify credentials; native mode refused
+
+The native Spotify module is now loaded, started and connected to Wi-Fi.
+It still has NOT authenticated or played music. This is not a network
+or linker failure. The initial BG-19 credential checker only used the
+hard-coded `ms0:/PSP/GAME/PSPOTIFY/spotify.cfg` directory, but PSP
+Game Categories can place the EBOOT in a category subdirectory.
+
+Native runner now searches the canonical PSPotify EBOOT folder, then
+up to two directory levels beneath `ms0:/PSP/GAME`, and finally the
+legacy `ms0:/spotify.cfg`. It checks that `EBOOT.PBP` and `spotify.cfg`
+are adjacent (except the legacy root case) and requires an existing
+refresh token or compatible keymaster credential blob. No pairing
+in-GAME. It never logs token or blob values, and does not copy or
+modify the user's EBOOT/credentials. If no paired cfg exists, the
+user must first complete pairing in the foreground PSPotify EBOOT.
+
+Build just USER again and safely deploy via the existing script:
+
+    cd D:\Projects\PSPotify-ME
+    git pull --ff-only origin feature/bg19-native-spotify
+    .\tools\build_bg19_native.ps1
+    .\tools\install_bg19_native.ps1
+
+On the next hardware test look for `BG19: paired Spotify credentials
+found beside EBOOT` (or the root variant), then the native RAM guard
+and `BG19: Spotify session authenticated on PSP (no PC)`.
+Audio output remains experimental until logged and heard.
