@@ -204,11 +204,11 @@ static char cover_tex_id[24];
 static char theme_names[MAX_THEMES][32];
 static uint32_t theme_swatch[MAX_THEMES];   /* accent, shown in Settings */
 static int theme_count, theme_active = -1;
-/* Spotify Connect is work in progress (branch wip/spotify-connect): built
- * in but switched off, and without its Settings row, unless
- * PSPOTIFY_CONNECT is 1. */
+/* BG-22 compiles the existing EBOOT Connect receiver and controller
+ * together. Incoming Connect is opt-in and defaults OFF for safety.
+ * This does not enable GAME PRX auto-network startup. */
 #ifndef PSPOTIFY_CONNECT
-#define PSPOTIFY_CONNECT 0
+#define PSPOTIFY_CONNECT 1
 #endif
 /* Settings: level 0 lists the groups, level 1 the rows of the open one. */
 static ui_row group_rows[PREF_GROUPS + 1];
@@ -222,8 +222,8 @@ static int open_group = -1;
  * existing loader thread, never during a UI frame. No GAME PRX change. */
 static spotify_remote_device remote_staged[SPOTIFY_REMOTE_MAX_DEVICES];
 static spotify_remote_device remote_live[SPOTIFY_REMOTE_MAX_DEVICES];
-static ui_row remote_rows[SPOTIFY_REMOTE_MAX_DEVICES + 2];
-static ui_row remote_action_rows[6];
+static ui_row remote_rows[SPOTIFY_REMOTE_MAX_DEVICES + 3];
+static ui_row remote_action_rows[7];
 static volatile unsigned remote_req_seq, remote_done_seq, remote_shown_seq;
 static volatile int remote_result;
 static volatile unsigned remote_cmd_req_seq, remote_cmd_done_seq, remote_cmd_shown_seq;
@@ -831,6 +831,17 @@ static void remote_rebuild_rows(void)
     copy_text(row->subtitle, sizeof row->subtitle, ui_tr("Discover Spotify Connect players"));
     row->icon = ICON_CAST;
     row->color = 0xFF0E7490u;
+    row = &remote_rows[n++];
+    memset(row, 0, sizeof *row);
+    copy_text(row->title, sizeof row->title, ui_tr("PSP receiver"));
+    copy_text(row->subtitle, sizeof row->subtitle,
+              ui_tr(prefs[PREF_CONNECT]
+                    ? (connect_online() ? "Visible in Spotify apps"
+                                        : "Connecting to Spotify Connect")
+                    : "Press X to enable receiver"));
+    row->icon = ICON_CAST;
+    row->color = 0xFF0E7490u;
+    row->playing = connect_online();
     for (int i = 0; i < remote_live_count; ++i) {
         const spotify_remote_device *d = &remote_live[i];
         row = &remote_rows[n++];
@@ -870,26 +881,28 @@ static void remote_open_controls(int index)
     remote_selected = index;
     remote_target_volume = remote_live[index].volume >= 0
         ? remote_live[index].volume : 50;
-    static const char *const labels[6] = {
-        "Remote: Play", "Remote: Pause", "Remote: Next",
-        "Remote: Previous", "Remote: Volume +10", "Remote: Volume -10"
+    static const char *const labels[7] = {
+        "Transfer playback here", "Remote: Play", "Remote: Pause",
+        "Remote: Next", "Remote: Previous",
+        "Remote: Volume +10", "Remote: Volume -10"
     };
-    static const unsigned icons[6] = {
-        ICON_PLAY, ICON_PAUSE, ICON_SKIP_FORWARD,
+    static const unsigned icons[7] = {
+        ICON_CAST, ICON_PLAY, ICON_PAUSE, ICON_SKIP_FORWARD,
         ICON_SKIP_BACK, ICON_VOLUME, ICON_VOLUME
     };
     ui_list *l = &xmb.lists[UI_CAT_DEVICES][1];
     l->rows = remote_action_rows;
-    l->count = 6;
+    l->count = 7;
     l->plain = 1;
     l->loading = 0;
     copy_text(l->header, sizeof l->header, remote_live[index].name);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         ui_row *row = &remote_action_rows[i];
         memset(row, 0, sizeof *row);
         copy_text(row->title, sizeof row->title, ui_tr(labels[i]));
         copy_text(row->subtitle, sizeof row->subtitle,
-                  ui_tr("Controls Spotify on this device"));
+                  ui_tr(i == 0 ? "Move music to this device"
+                               : "Controls Spotify on this device"));
         row->icon = icons[i];
         row->color = 0xFF0E7490u;
     }
@@ -900,18 +913,24 @@ static void remote_open_controls(int index)
 static void remote_send_action(int action)
 {
     if (remote_selected < 0 || remote_selected >= remote_live_count ||
-        action < 0 || action >= 6) return;
+        action < 0 || action >= 7) return;
     if (remote_cmd_req_seq != remote_cmd_done_seq) {
         ui_toast(&xmb, "Still busy, try again in a moment");
         return;
     }
-    static const int command[6] = {
-        SPOTIFY_REMOTE_RESUME, SPOTIFY_REMOTE_PAUSE, SPOTIFY_REMOTE_NEXT,
-        SPOTIFY_REMOTE_PREV, SPOTIFY_REMOTE_VOLUME, SPOTIFY_REMOTE_VOLUME
+    if ((action == 5 || action == 6) &&
+        !remote_live[remote_selected].supports_volume) {
+        ui_toast(&xmb, "Device volume control unavailable");
+        return;
+    }
+    static const int command[7] = {
+        SPOTIFY_REMOTE_TRANSFER, SPOTIFY_REMOTE_RESUME, SPOTIFY_REMOTE_PAUSE,
+        SPOTIFY_REMOTE_NEXT, SPOTIFY_REMOTE_PREV,
+        SPOTIFY_REMOTE_VOLUME, SPOTIFY_REMOTE_VOLUME
     };
     remote_cmd_type = command[action];
-    if (action == 4) remote_target_volume += 10;
-    if (action == 5) remote_target_volume -= 10;
+    if (action == 5) remote_target_volume += 10;
+    if (action == 6) remote_target_volume -= 10;
     if (remote_target_volume < 0) remote_target_volume = 0;
     if (remote_target_volume > 100) remote_target_volume = 100;
     remote_cmd_volume = remote_target_volume;
@@ -965,6 +984,19 @@ static void save_settings(void)
     fprintf(f, "\n# on: write spotify.log for bug reports (from the next start)\n"
                "debug = %s\n", log_enabled() ? "on" : "off");
     fclose(f);
+}
+
+/* Only start inbound Connect after the user explicitly enables it.
+ * This choice is persisted by the ordinary EBOOT settings mechanism. */
+static void remote_toggle_receiver(void)
+{
+    if (!PSPOTIFY_CONNECT) return;
+    prefs[PREF_CONNECT] = !prefs[PREF_CONNECT];
+    if (prefs[PREF_CONNECT]) connect_start(&ctx, connect_name());
+    else connect_stop();
+    save_settings();
+    remote_rebuild_rows();
+    ui_toast(&xmb, prefs[PREF_CONNECT] ? "Receiver enabled" : "Receiver disabled");
 }
 
 static void apply_theme(int i, int instant)
@@ -1031,7 +1063,7 @@ static void load_settings(void)
     path_in_app(path, sizeof path, "settings.ini");
     prefs_defaults();
     pref_set_shown(PREF_CONNECT, PSPOTIFY_CONNECT);
-    prefs[PREF_CONNECT] = PSPOTIFY_CONNECT;
+    /* Keep the saved choice; on fresh installs prefs_defaults() is OFF. */
     FILE *f = fopen(path, "r");
     int has_debug = 0, has_new_keys = 0;
     if (f) {
@@ -1901,6 +1933,12 @@ static void sync_state(void)
     if (in_devices && !was_devices && xmb.level[UI_CAT_DEVICES] == 0)
         remote_request_refresh();
     was_devices = in_devices;
+    static int receiver_online_shown = -1;
+    if (receiver_online_shown != connect_online() &&
+        remote_req_seq == remote_done_seq) {
+        receiver_online_shown = connect_online();
+        remote_rebuild_rows();
+    }
     if (remote_done_seq != remote_shown_seq) {
         int count = remote_result;
         remote_live_count = count > 0 ? count : 0;
@@ -1914,7 +1952,8 @@ static void sync_state(void)
     if (remote_cmd_done_seq != remote_cmd_shown_seq) {
         remote_cmd_shown_seq = remote_cmd_done_seq;
         if (remote_cmd_result == 204)
-            ui_toast(&xmb, "Command sent");
+            ui_toast(&xmb, remote_cmd_type == SPOTIFY_REMOTE_TRANSFER
+                             ? "Transfer requested" : "Command sent");
         else if (remote_cmd_result == 401 || remote_cmd_result == 403)
             ui_toast(&xmb, "Remote needs Spotify API access");
         else if (remote_cmd_result == 429)
@@ -2756,6 +2795,7 @@ static void pref_changed(pref_id id)
     case PREF_CONNECT:
         if (prefs[id]) connect_start(&ctx, connect_name());
         else connect_stop();
+        remote_rebuild_rows();
         log_printf("UI: Spotify Connect %s\n", prefs[id] ? "on" : "off");
         break;
     default:
@@ -2842,7 +2882,8 @@ static int handle(const ui_event *e)
         if (e->category == UI_CAT_DEVICES) {
             if (e->level == 0) {
                 if (e->index == 0) remote_request_refresh();
-                else remote_open_controls(e->index - 1);
+                else if (e->index == 1) remote_toggle_receiver();
+                else remote_open_controls(e->index - 2);
             } else {
                 remote_send_action(e->index);
             }
