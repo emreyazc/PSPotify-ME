@@ -92,6 +92,9 @@ static int read_game_selection(char selected_id[24])
         if (*end) return -1;
     }
     if (strcmp(line, "LIKED") == 0) return 1;
+    /* OFF disables automatic GAME playback. The existing manual chord
+     * remains available and uses the old manual/Liked fallback. */
+    if (strcmp(line, "OFF") == 0) return 0;
     if (strncmp(line, "PLAYLIST ", 9) == 0 &&
         valid_track(line + 9)) {
         memcpy(selected_id, line + 9, 23);
