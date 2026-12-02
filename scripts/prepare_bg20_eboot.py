@@ -4,7 +4,6 @@ Fetch pinned source dependencies and font data using the host's Python.
 Compile the dependencies and EBOOT inside one PSPDEV Docker invocation;
 the Docker image does not need Python.
 """
-import re
 import shutil
 import subprocess
 
@@ -55,19 +54,24 @@ def stage_portable_me_dependencies():
             "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/embedded.c "
             "-P ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake"
         )
-        # The two pinned repos indent the input/output lines differently
-        # (custom-core: 10 spaces, safe-task: 12). Match the actual CMake
-        # three-line command rather than assuming a fixed indentation.
-        command_pattern = re.compile(
-            r"(?m)^[ \\t]*COMMAND[ \\t]+\\$\\{Python3_EXECUTABLE\\}[ \\t]+"
-            r"\\$\\{CMAKE_CURRENT_SOURCE_DIR\\}/embed-prx\\.py[ \\t]*\\n"
-            r"[ \\t]*\\$\\{CMAKE_CURRENT_BINARY_DIR\\}/kernel/kcall\\.prx[ \\t]*\\n"
-            r"[ \\t]*\\$\\{CMAKE_CURRENT_BINARY_DIR\\}/embedded\\.c[ \\t]*(?=\\n|$)"
-        )
-        portable, replaced = command_pattern.subn(
-            lambda match: match.group(0).split("COMMAND", 1)[0] +
-            portable_command, original
-        )
+        # Match the 3 CMake input lines as individual stripped lines.
+        # Both pinned repos use distinct indentation; Python text slices
+        # avoid regex escaping and preserve the surrounding CMake file.
+        lines = original.splitlines(keepends=True)
+        matches = [
+            i for i in range(len(lines) - 2)
+            if lines[i].strip() == python_command
+            and lines[i + 1].strip() ==
+            "${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx"
+            and lines[i + 2].strip() ==
+            "${CMAKE_CURRENT_BINARY_DIR}/embedded.c"
+        ]
+        replaced = len(matches)
+        if replaced == 1:
+            i = matches[0]
+            indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+            lines[i:i + 3] = [indent + portable_command + "\n"]
+        portable = "".join(lines)
         if replaced != 1:
             raise RuntimeError(
                 f"{name}: expected one pinned ME embed command, found {replaced}"
