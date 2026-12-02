@@ -416,6 +416,10 @@ static int put_state(int reason)
         sync_clock(cluster, reply_len, sent);
         status_sent = s;
         sent_at_ms = now_ms();
+        /* No credentials or song IDs: diagnose whether the Connect cluster
+         * accepted active playback state after an incoming transfer. */
+        log_printf("CONNECT: state OK reason=%d active=%d playing=%d position=%u ms\n",
+                   reason, s.active, s.playing, s.position_ms);
     } else {
         log_printf("CONNECT: state update HTTP %d\n", st);
     }
@@ -650,7 +654,10 @@ static void handle_play(const char *json)
     if (!context_uri[0] && track_uri[0])
         copy_text(context_uri, sizeof context_uri, track_uri, strlen(track_uri));
     if (!context_uri[0]) return;
-    start_context(context_uri, track_uri, index, seek, 0, -1, -1);
+    /* Explicit PLAY may omit a track identifier; retain its index/first-track
+     * fallback. Incoming TRANSFER does not use this fallback. */
+    start_context(context_uri, track_uri, index >= 0 ? index : 0,
+                  seek, 0, -1, -1);
 }
 
 /* A player command; returns 1 when handled. */
@@ -769,6 +776,12 @@ static void handle_cluster(const uint8_t *data, size_t len)
         return;
     const int us = active_len == strlen(SPOTIFY_DEVICE_ID) &&
                    !memcmp(active, SPOTIFY_DEVICE_ID, active_len);
+    static int last_active_is_us = -1;
+    if (last_active_is_us != us) {
+        log_printf("CONNECT: cluster active device is %s\n",
+                   us ? "PSP" : "another player");
+        last_active_is_us = us;
+    }
     if (!us && status_now.active && status_now.playing) {
         connect_command c;
         memset(&c, 0, sizeof c);
