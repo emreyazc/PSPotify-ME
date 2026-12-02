@@ -260,7 +260,7 @@ static const char *const cat_titles[UI_CATS] = {
 };
 static const unsigned cat_icon[UI_CATS] = {
     ICON_SEARCH, ICON_HISTORY, ICON_HEART, ICON_LIST_MUSIC, ICON_MUSIC, ICON_QUEUE, ICON_SLIDERS,
-    ICON_USER
+    ICON_USER, ICON_CAST
 };
 static int cat_all[UI_CATS] = { 0, 1, 2, 3, UI_CAT_MY_PLAYLISTS, 4, 5, UI_CAT_DEVICES, 6 };
 static unsigned char cat_hidden[UI_CATS];
