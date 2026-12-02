@@ -33,8 +33,10 @@ separate firmware-level research task, **not a feature of this release**.
 - Accepted file values: `LIKED\n`, `PLAYLIST <22-base62-id>\n`, `OFF\n`.
 - `spotify/ui.c`: writes a validated source choice using a normal PSP
   Memory Stick file; never modifies the paired `spotify.cfg`.
-- `background/pspotify_bg.c`: only when the music enable flag is already
-  on and source choice is valid, arms a **one-shot delayed autostart** after
+- `background/pspotify_bg.c`: when a valid source is explicitly
+  selected, temporarily enables the GAME music output in memory even if
+  the older `enabled.txt` flag had been off. It arms a **one-shot delayed
+  autostart** after
   its existing 4-second game stabilization period, and another 9 seconds
   of GAME execution. No native network module is loaded at game boot.
   No auto-attempt for a missing/OFF/invalid choice.
