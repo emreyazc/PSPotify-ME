@@ -767,7 +767,10 @@ static void handle_message(char *json)
     if (!end) return;
     uint8_t *payload = NULL;
     int n = decode_payload(b64, (size_t)(end - b64), &payload);
-    if (n <= 0) return;
+    if (n <= 0) {
+        free(payload);
+        return;
+    }
     if (!strncmp(uri, "hm://connect-state/v1/cluster", 29)) {
         handle_cluster(payload, (size_t)n);
     } else if (!strncmp(uri, "hm://connect-state/v1/connect/volume", 36)) {
@@ -937,7 +940,10 @@ void connect_start(spotify_ctx *ctx, const char *name)
     copy_text(device_name, sizeof device_name, name, strlen(name));
     quit = 0;
     thread = sceKernelCreateThread("connect", connect_thread, 0x30, 0x10000, 0, NULL);
-    if (thread >= 0) sceKernelStartThread(thread, 0, NULL);
+    if (thread >= 0 && sceKernelStartThread(thread, 0, NULL) < 0) {
+        sceKernelDeleteThread(thread);
+        thread = -1;
+    }
 }
 
 void connect_stop(void)
