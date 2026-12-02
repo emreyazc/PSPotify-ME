@@ -4,6 +4,7 @@ Fetch pinned source dependencies and font data using the host's Python.
 Compile the dependencies and EBOOT inside one PSPDEV Docker invocation;
 the Docker image does not need Python.
 """
+import re
 import shutil
 import subprocess
 
@@ -54,20 +55,40 @@ def stage_portable_me_dependencies():
             "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/embedded.c "
             "-P ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake"
         )
-        portable = original.replace(
+        # The two pinned repos indent the input/output lines differently
+        # (custom-core: 10 spaces, safe-task: 12). Match the actual CMake
+        # three-line command rather than assuming a fixed indentation.
+        command_pattern = re.compile(
+            r"(?m)^[ \\t]*COMMAND[ \\t]+\\$\\{Python3_EXECUTABLE\\}[ \\t]+"
+            r"\\$\\{CMAKE_CURRENT_SOURCE_DIR\\}/embed-prx\\.py[ \\t]*\\n"
+            r"[ \\t]*\\$\\{CMAKE_CURRENT_BINARY_DIR\\}/kernel/kcall\\.prx[ \\t]*\\n"
+            r"[ \\t]*\\$\\{CMAKE_CURRENT_BINARY_DIR\\}/embedded\\.c[ \\t]*(?=\\n|$)"
+        )
+        portable, replaced = command_pattern.subn(
+            lambda match: match.group(0).split("COMMAND", 1)[0] +
+            portable_command, original
+        )
+        if replaced != 1:
+            raise RuntimeError(
+                f"{name}: expected one pinned ME embed command, found {replaced}"
+            )
+        portable = portable.replace(
             python_requirement,
             "# BG20 staged dependency: CMake-only generator, no Docker Python"
-        ).replace(
-            python_command + "\n"
-            "          ${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx\n"
-            "          ${CMAKE_CURRENT_BINARY_DIR}/embedded.c",
-            portable_command,
         ).replace(
             "DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx.py",
             "DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake"
         )
-        if portable_command not in portable or python_command in portable:
-            raise RuntimeError(f"{name}: BG-20 staged embedding replacement failed")
+        if (portable.count(portable_command) != 1 or
+                python_command in portable or
+                "Python3_EXECUTABLE" in portable or
+                "find_package(Python3" in portable or
+                "DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx.py" in portable or
+                portable.count("DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake") != 1):
+            raise RuntimeError(
+                f"{name}: staged generator verification failed; "
+                "original pinned clones remain untouched"
+            )
         cmake_file.write_text(portable, encoding="utf-8", newline="\n")
         shutil.copyfile(generator, target / "embed-prx-bg20.cmake")
 
