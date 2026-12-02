@@ -326,6 +326,9 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         if (*stop) break;
         if (result < 0) {
             log_code("BG19: native Spotify playback failed", result);
+            /* Preserve the already-verified BG-19 manual/Liked fallback:
+             * bounded skip is opt-in for the new XMB-selected queue only. */
+            if (selection != 1 && selection != 2) break;
             log_code("BG20: skipping unavailable track index", current);
             if (++consecutive_failures >= count) {
                 log_text("BG20: no playable tracks in selected queue; stopping safely");
