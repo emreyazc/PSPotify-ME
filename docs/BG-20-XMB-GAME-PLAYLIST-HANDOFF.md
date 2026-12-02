@@ -127,3 +127,30 @@ Previous installed native GAME/USER recovery is separate:
 
 **Status:** Implemented in repository source. EBOOT and PRX compilation,
 PSP-3000 installation and GAME hardware verification are still pending.
+
+## Host build troubleshooting: Windows PSPDEV Docker
+
+Verified by user on Windows Python 3.13: `fonttools 4.69.1` can subset
+all Inter text/icon assets successfully. The first EBOOT build stopped
+before C compilation due to CRLF in the Docker /bin/sh script; the
+PowerShell wrapper now runs an LF-normalized temporary copy. The next
+configure stopped in CMake's `FindPackageHandleStandardArgs`, and
+Windows PowerShell 5.1's `$ErrorActionPreference = Stop` truncated stderr
+at the first native command error.
+
+Source inspection of both pinned ME patches established that their
+`CMakeLists.txt` explicitly called `find_package(Python3 REQUIRED
+COMPONENTS Interpreter)`; PSPDEV's container may not have Python3,
+even though it provides CMake and psp-gcc. The BG-20 build now stages
+separate copies of these already-patched sources under
+`.deps/bg20-stage/{custom-core,safe-task}`, replaces only the CMake/Python
+PRX embedding generator with a pure CMake script, and compiles these
+staged copies. The original pinned dependency clones and their patches
+are NOT modified. The Windows PowerShell build wrapper captures complete
+stdout+stderr to `bg20_eboot_compile.log` and shows the last 100 lines
+if compilation fails, before raising a controlled failure.
+
+**Status**: these fixes are source changes. A complete PSPDEV EBOOT
+cross-build is still NOT hardware/compiler verified. If CMake still fails,
+use the complete `bg20_eboot_compile.log` rather than guessing the missing
+package; do not install an EBOOT without a verified build.
