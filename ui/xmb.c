@@ -17,6 +17,23 @@ const char *ui_tr(const char *english)
     if (!english || !ui_language) return english;
     static const struct { const char *en, *tr; } messages[] = {
         { "Search", "Ara" },
+        { "Devices", "Cihazlar" },
+        { "Refresh devices", "Cihazları yenile" },
+        { "Discover Spotify Connect players", "Spotify Connect cihazlarını bul" },
+        { "Remote: Play", "Uzaktan: Çal" },
+        { "Remote: Pause", "Uzaktan: Duraklat" },
+        { "Remote: Next", "Uzaktan: Sonraki" },
+        { "Remote: Previous", "Uzaktan: Önceki" },
+        { "Remote: Volume +10", "Uzaktan: Ses +10" },
+        { "Remote: Volume -10", "Uzaktan: Ses -10" },
+        { "Controls Spotify on this device", "Bu cihazdaki Spotify'ı yönet" },
+        { "Command sent", "Komut gönderildi" },
+        { "Remote command failed", "Uzaktan komut başarısız" },
+        { "Remote needs Spotify API access", "Spotify API erişimi gerekli" },
+        { "No Spotify devices found", "Spotify cihazı bulunamadı" },
+        { "Spotify remote rate limited", "Spotify uzaktan kontrol kotası doldu" },
+        { "Spotify remote unavailable", "Spotify uzaktan kontrol kullanılamıyor" },
+        { "Device is restricted", "Cihazın kontrolü kısıtlı" },
         { "Pair this PSP with your Spotify account", "PSP'yi Spotify hesabınla eşleştir" },
         { "On a phone or computer, open spotify.com/pair and enter:", "Telefonda/PC'de spotify.com/pair aç, kodu gir:" },
         { "Waiting for approval… (only once)", "Onay bekleniyor… (yalnızca bir kez)" },
@@ -262,11 +279,11 @@ const char *ui_tr(const char *english)
 
 static const char *const cat_names[UI_CATS] = {
     "Search", "Recent", "Liked Songs", "Playlists", "Now Playing", "Queue", "Settings",
-    "My Playlists"
+    "My Playlists", "Devices"
 };
 static const unsigned cat_icons[UI_CATS] = {
     ICON_SEARCH, ICON_HISTORY, ICON_HEART, ICON_LIST_MUSIC, ICON_MUSIC, ICON_QUEUE, ICON_SLIDERS,
-    ICON_USER
+    ICON_USER, ICON_CAST
 };
 
 static float clampf(float v, float lo, float hi)
