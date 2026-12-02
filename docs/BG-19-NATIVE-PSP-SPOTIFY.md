@@ -664,3 +664,58 @@ same sequence; if the game runs through menus normally afterwards,
 capture status.log and net-worker.log. If a true hard hang or PSP
 power-off reappears, stop tests and restore the immediate preceding
 BG-19 snapshot via tools/restore_bg19_previous.ps1.
+
+## BG-19 hardware report — nested GAME menu still makes audio stutter
+
+The second optimized GAME PRX (vblank fallback capped at 10 Hz) was
+installed and tested on PSP-3000 / Metal Slug Anthology. Native Spotify
+still plays; all BG playback controls work; normal GAME+BG overlay use
+is stable. But when the game's own paused menu is visible and the BG
+overlay is opened on top, the game becomes sluggish and the Spotify
+audio stutters. Dismissing the BG overlay with Circle and exiting the
+game's menu restores normal audio and gameplay. Not a permanent hang;
+no spontaneous shutdown reported on this attempt.
+
+Code review confirmed why the 10 Hz patch alone was insufficient:
+the fallback painter was throttled, but the active
+`sceDisplaySetFrameBuf` hook still executed full `draw_menu` on EVERY
+GAME display flip. Some games may flip frames continuously even while
+their own pause/menu screen is displayed.
+
+### BG-19 GAME prerender optimization
+
+- Allocate one optional 480x272x32bpp scratch raster (522240 bytes)
+  from the USER partition at GAME plugin init. This deliberately
+  avoids adding half a MiB of static GAME kernel PRX BSS.
+- On first display-format observation, and whenever overlay selection,
+  volume, play/pause, track index or visibility changes, the dedicated
+  BG overlay thread rerenders the menu into the scratch surface.
+- The GAME's display syscall hook copies only the prepared 304x207
+  panel rectangle into the incoming eDRAM framebuffer. No font glyph
+  evaluation, raster rectangle drawing, or colour conversion occurs
+  in the GAME syscall when cache is available.
+- The existing nonblocking painter claim synchronizes cache builds
+  and frame blits so the overlay cannot display a half-updated image.
+- The independent vblank fallback uses the same cached image.
+- If USER cache allocation fails, retain the old direct-render path
+  instead of making Spotify or gameplay fail to load.
+- Pixel format is re-detected and cached raster is rebuilt when
+  framebuffer shifts between 16-bit PSP formats and 32-bit 8888.
+- Cache is freed at overlay shutdown after the display hook is removed
+  and painter is no longer active; if still painting, avoid UAF and
+  let GAME teardown reclaim the USER block.
+- `status.log` reports one of:
+    BG19: menu raster cache active; game flips copy prepared pixels
+    BG19: menu raster cache unavailable; direct drawing fallback
+
+The underlying native Spotify USER PRX, 4 MiB heap cap, paired
+credentials, net worker, audio output, PCM buffer and media controls
+are unchanged. This is a targeted GAME menu optimization only;
+it has NOT been compiled/tested on hardware by the assistant.
+
+To test, rebuild ONLY GAME using tools/build_bg19_game.ps1 and use
+tools/install_bg19_native.ps1 with safe snapshots. Validate audio
+normally before the exact nested-game-menu case. If audio stutters
+again, collect GAME status.log (look for BG19 cache active/fallback),
+and net-worker.log. Stop repeated crash trials; previous working BG19
+can be restored from the paired install snapshot.
