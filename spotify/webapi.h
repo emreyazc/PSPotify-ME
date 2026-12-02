@@ -136,6 +136,7 @@ typedef struct {
     char type[24];
     int active;
     int restricted;
+    int supports_volume;
     int volume;                 /* -1 when unknown */
 } spotify_remote_device;
 
@@ -144,12 +145,14 @@ enum {
     SPOTIFY_REMOTE_PAUSE,
     SPOTIFY_REMOTE_NEXT,
     SPOTIFY_REMOTE_PREV,
-    SPOTIFY_REMOTE_VOLUME
+    SPOTIFY_REMOTE_VOLUME,
+    SPOTIFY_REMOTE_TRANSFER
 };
 /* Return 0..max devices, or negative HTTP/transport error. */
 int spotify_remote_devices(const char *bearer, spotify_remote_device *out, int max);
-/* Target device only; never affects the PSP's local audio queue.
- * Returns 204 on a successful Spotify player command. */
+/* Controls a selected Spotify Connect device. TRANSFER moves current playback
+ * to that device without forcing play/pause state. Returns HTTP 204 if
+ * accepted; real playback still requires device-side verification. */
 int spotify_remote_command(const char *bearer, const char *device_id,
                            int command, int volume_percent);
 
