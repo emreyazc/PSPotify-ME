@@ -217,6 +217,20 @@ static int group_view[PREF_GROUPS + 1], group_count;    /* row -> PREF_GROUP_*, 
 static ui_row option_rows[OPTION_ROWS];
 static int option_view[OPTION_ROWS];    /* row -> pref, theme or category */
 static int open_group = -1;
+
+/* BG-21 outbound Spotify Connect. The reader and sender run on the already
+ * existing loader thread, never during a UI frame. No GAME PRX change. */
+static spotify_remote_device remote_staged[SPOTIFY_REMOTE_MAX_DEVICES];
+static spotify_remote_device remote_live[SPOTIFY_REMOTE_MAX_DEVICES];
+static ui_row remote_rows[SPOTIFY_REMOTE_MAX_DEVICES + 2];
+static ui_row remote_action_rows[6];
+static volatile unsigned remote_req_seq, remote_done_seq, remote_shown_seq;
+static volatile int remote_result;
+static volatile unsigned remote_cmd_req_seq, remote_cmd_done_seq, remote_cmd_shown_seq;
+static volatile int remote_cmd_result;
+static char remote_cmd_device_id[96];
+static int remote_cmd_type, remote_cmd_volume;
+static int remote_live_count, remote_selected = -1, remote_target_volume = 50;
 static char theme_wallpaper[MAX_THEMES];    /* 1: the theme names a wallpaper */
 
 static const char *connect_name(void)
@@ -237,17 +251,18 @@ static int prebake_pending = 1;
 
 /* Categories: all of them in the user's order, and which are hidden. */
 static const char *const cat_tokens[UI_CATS] = {
-    "search", "recent", "liked", "playlists", "now", "queue", "settings", "my_playlists"
+    "search", "recent", "liked", "playlists", "now", "queue", "settings", "my_playlists",
+    "devices"
 };
 static const char *const cat_titles[UI_CATS] = {
     "Search", "Recent", "Liked Songs", "Playlists", "Now Playing", "Queue", "Settings",
-    "My Playlists"
+    "My Playlists", "Devices"
 };
 static const unsigned cat_icon[UI_CATS] = {
     ICON_SEARCH, ICON_HISTORY, ICON_HEART, ICON_LIST_MUSIC, ICON_MUSIC, ICON_QUEUE, ICON_SLIDERS,
     ICON_USER
 };
-static int cat_all[UI_CATS] = { 0, 1, 2, 3, UI_CAT_MY_PLAYLISTS, 4, 5, 6 };
+static int cat_all[UI_CATS] = { 0, 1, 2, 3, UI_CAT_MY_PLAYLISTS, 4, 5, UI_CAT_DEVICES, 6 };
 static unsigned char cat_hidden[UI_CATS];
 /* PREF_START values, in order. */
 static const int start_categories[] = {
@@ -791,6 +806,120 @@ static void fill_settings(void)
     fill_options();
 }
 
+
+/* ------------------------------------------------ BG-21 device controller */
+
+static void remote_request_refresh(void)
+{
+    if (remote_req_seq != remote_done_seq) {
+        ui_toast(&xmb, "Still busy, try again in a moment");
+        return;
+    }
+    xmb.lists[UI_CAT_DEVICES][0].loading = 1;
+    ++remote_req_seq;
+}
+
+static void remote_rebuild_rows(void)
+{
+    ui_list *l = &xmb.lists[UI_CAT_DEVICES][0];
+    l->rows = remote_rows;
+    l->plain = 0;
+    int n = 0;
+    ui_row *row = &remote_rows[n++];
+    memset(row, 0, sizeof *row);
+    copy_text(row->title, sizeof row->title, ui_tr("Refresh devices"));
+    copy_text(row->subtitle, sizeof row->subtitle, ui_tr("Discover Spotify Connect players"));
+    row->icon = ICON_CAST;
+    row->color = 0xFF0E7490u;
+    for (int i = 0; i < remote_live_count; ++i) {
+        const spotify_remote_device *d = &remote_live[i];
+        row = &remote_rows[n++];
+        memset(row, 0, sizeof *row);
+        copy_text(row->title, sizeof row->title, d->name);
+        snprintf(row->subtitle, sizeof row->subtitle, "%s%s%s",
+                 d->type, d->active ? " - active" : "",
+                 d->restricted ? " - restricted" : "");
+        row->icon = ICON_CAST;
+        row->color = row_color(d->id);
+        row->playing = d->active;
+    }
+    if (!remote_live_count) {
+        row = &remote_rows[n++];
+        memset(row, 0, sizeof *row);
+        const char *message = remote_result == -401 || remote_result == -403
+            ? "Remote needs Spotify API access"
+            : remote_result == -429 ? "Spotify remote rate limited"
+            : remote_result < 0 ? "Spotify remote unavailable"
+            : "No Spotify devices found";
+        copy_text(row->title, sizeof row->title, ui_tr(message));
+        row->icon = ICON_INFO;
+        row->color = 0xFF3A3F4Au;
+    }
+    l->count = n;
+    l->loading = 0;
+    if (xmb.sel[UI_CAT_DEVICES][0] >= n) xmb.sel[UI_CAT_DEVICES][0] = 0;
+}
+
+static void remote_open_controls(int index)
+{
+    if (index < 0 || index >= remote_live_count) return;
+    if (remote_live[index].restricted) {
+        ui_toast(&xmb, "Device is restricted");
+        return;
+    }
+    remote_selected = index;
+    remote_target_volume = remote_live[index].volume >= 0
+        ? remote_live[index].volume : 50;
+    static const char *const labels[6] = {
+        "Remote: Play", "Remote: Pause", "Remote: Next",
+        "Remote: Previous", "Remote: Volume +10", "Remote: Volume -10"
+    };
+    static const unsigned icons[6] = {
+        ICON_PLAY, ICON_PAUSE, ICON_SKIP_FORWARD,
+        ICON_SKIP_BACK, ICON_VOLUME, ICON_VOLUME
+    };
+    ui_list *l = &xmb.lists[UI_CAT_DEVICES][1];
+    l->rows = remote_action_rows;
+    l->count = 6;
+    l->plain = 1;
+    l->loading = 0;
+    copy_text(l->header, sizeof l->header, remote_live[index].name);
+    for (int i = 0; i < 6; ++i) {
+        ui_row *row = &remote_action_rows[i];
+        memset(row, 0, sizeof *row);
+        copy_text(row->title, sizeof row->title, ui_tr(labels[i]));
+        copy_text(row->subtitle, sizeof row->subtitle,
+                  ui_tr("Controls Spotify on this device"));
+        row->icon = icons[i];
+        row->color = 0xFF0E7490u;
+    }
+    xmb.sel[UI_CAT_DEVICES][1] = 0;
+    ui_open_level(&xmb, UI_CAT_DEVICES);
+}
+
+static void remote_send_action(int action)
+{
+    if (remote_selected < 0 || remote_selected >= remote_live_count ||
+        action < 0 || action >= 6) return;
+    if (remote_cmd_req_seq != remote_cmd_done_seq) {
+        ui_toast(&xmb, "Still busy, try again in a moment");
+        return;
+    }
+    static const int command[6] = {
+        SPOTIFY_REMOTE_RESUME, SPOTIFY_REMOTE_PAUSE, SPOTIFY_REMOTE_NEXT,
+        SPOTIFY_REMOTE_PREV, SPOTIFY_REMOTE_VOLUME, SPOTIFY_REMOTE_VOLUME
+    };
+    remote_cmd_type = command[action];
+    if (action == 4) remote_target_volume += 10;
+    if (action == 5) remote_target_volume -= 10;
+    if (remote_target_volume < 0) remote_target_volume = 0;
+    if (remote_target_volume > 100) remote_target_volume = 100;
+    remote_cmd_volume = remote_target_volume;
+    copy_text(remote_cmd_device_id, sizeof remote_cmd_device_id,
+              remote_live[remote_selected].id);
+    ++remote_cmd_req_seq;
+}
+
 /* GAME PRX reads this one-byte state on launch. Default OFF on a fresh
  * installation. Keep it separate from PSPotify's ordinary settings.ini
  * because a different process loads the GAME plugin.
@@ -1021,6 +1150,20 @@ static int loader_thread(SceSize args, void *argp)
     (void)args;
     (void)argp;
     while (!player_quit) {
+        unsigned remote_cseq = remote_cmd_req_seq;
+        if (remote_cseq != remote_cmd_done_seq) {
+            remote_cmd_result = spotify_remote_command(ctx.web_token, remote_cmd_device_id,
+                                                        remote_cmd_type, remote_cmd_volume);
+            remote_cmd_done_seq = remote_cseq;
+            continue;
+        }
+        unsigned remote_seq = remote_req_seq;
+        if (remote_seq != remote_done_seq) {
+            remote_result = spotify_remote_devices(ctx.web_token, remote_staged,
+                                                   SPOTIFY_REMOTE_MAX_DEVICES);
+            remote_done_seq = remote_seq;
+            continue;
+        }
         unsigned recent_seq = recent_req_seq;
         if (recent_seq != recent_done_seq) {
             load_recent();
@@ -1752,6 +1895,33 @@ static void maybe_expand_visible_tracks(void)
 /* Picks up finished list loads and covers, and mirrors the player state. */
 static void sync_state(void)
 {
+    /* Device discovery only on entering the tab or tapping Refresh. */
+    static int was_devices;
+    int in_devices = xmb.cat == UI_CAT_DEVICES;
+    if (in_devices && !was_devices && xmb.level[UI_CAT_DEVICES] == 0)
+        remote_request_refresh();
+    was_devices = in_devices;
+    if (remote_done_seq != remote_shown_seq) {
+        int count = remote_result;
+        remote_live_count = count > 0 ? count : 0;
+        if (remote_live_count > SPOTIFY_REMOTE_MAX_DEVICES)
+            remote_live_count = SPOTIFY_REMOTE_MAX_DEVICES;
+        memcpy(remote_live, remote_staged,
+               (size_t)remote_live_count * sizeof remote_live[0]);
+        remote_shown_seq = remote_done_seq;
+        remote_rebuild_rows();
+    }
+    if (remote_cmd_done_seq != remote_cmd_shown_seq) {
+        remote_cmd_shown_seq = remote_cmd_done_seq;
+        if (remote_cmd_result == 204)
+            ui_toast(&xmb, "Command sent");
+        else if (remote_cmd_result == 401 || remote_cmd_result == 403)
+            ui_toast(&xmb, "Remote needs Spotify API access");
+        else if (remote_cmd_result == 429)
+            ui_toast(&xmb, "Spotify remote rate limited");
+        else
+            ui_toast(&xmb, "Remote command failed");
+    }
     const int liked_needs_all_names = prefs[PREF_TRACK_SORT] == TRACK_SORT_TITLE ||
                                       prefs[PREF_TRACK_SORT] == TRACK_SORT_ARTIST;
     if (liked_reload_requested) {
@@ -2669,7 +2839,14 @@ static int handle(const ui_event *e)
         if (e->category == UI_CAT_RECENT) skip_recent_refresh_once = 1;
         break;
     case UI_EV_OPEN:
-        if (e->category == UI_CAT_LIKED && liked_shown > 0) {
+        if (e->category == UI_CAT_DEVICES) {
+            if (e->level == 0) {
+                if (e->index == 0) remote_request_refresh();
+                else remote_open_controls(e->index - 1);
+            } else {
+                remote_send_action(e->index);
+            }
+        } else if (e->category == UI_CAT_LIKED && liked_shown > 0) {
             static char uri[sizeof ctx.cfg.username + 32];
             snprintf(uri, sizeof uri, "spotify:user:%s:collection", ctx.cfg.username);
             play_from(liked, liked_shown, e->index, -1, "Liked Songs", uri);
@@ -3006,6 +3183,7 @@ static int setup_ui(void)
     log_printf("UI: setup: settings\n");
     xmb.lists[UI_CAT_LIKED][0].loading = 1;
     load_settings();
+    remote_rebuild_rows();
     return 0;
 }
 
