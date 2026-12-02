@@ -1514,6 +1514,7 @@ int spotify_remote_devices(const char *bearer, spotify_remote_device *out, int m
         device.volume = (int)flat_json_int(object, "volume_percent", -1);
         device.active = remote_json_bool(object, "is_active");
         device.restricted = remote_json_bool(object, "is_restricted");
+        device.supports_volume = remote_json_bool(object, "supports_volume");
         if (flat_json_string(object, "id", device.id, sizeof device.id) == 0 &&
             flat_json_string(object, "name", device.name, sizeof device.name) == 0 &&
             device.id[0]) {
@@ -1537,6 +1538,25 @@ int spotify_remote_command(const char *bearer, const char *device_id,
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
               (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
             return -1;
+    /* Transfer Playback is an independent JSON-body endpoint. Omitting
+     * the optional "play" member retains the current playing/paused state. */
+    if (command == SPOTIFY_REMOTE_TRANSFER) {
+        char body[144];
+        int n = snprintf(body, sizeof body, "{\"device_ids\":[\"%s\"]}", device_id);
+        if (n <= 0 || n >= (int)sizeof body) return -1;
+        lock();
+        if (remote_auth_headers(bearer) < 0) { unlock(); return -401; }
+        const char *json_header = "Content-Type: application/json\r\n";
+        size_t used = strlen(headers), add = strlen(json_header);
+        if (used + add >= sizeof headers) { unlock(); return -1; }
+        memcpy(headers + used, json_header, add + 1u);
+        size_t len = 0;
+        int status = request_all("PUT", "https://api.spotify.com/v1/me/player",
+                                 headers, (const uint8_t *)body, (size_t)n, &len);
+        log_printf("REMOTE: transfer HTTP %d\n", status);
+        unlock();
+        return status;
+    }
     const char *method = NULL, *endpoint = NULL;
     switch (command) {
     case SPOTIFY_REMOTE_RESUME: method = "PUT"; endpoint = "play"; break;
