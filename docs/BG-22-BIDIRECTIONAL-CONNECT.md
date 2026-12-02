@@ -75,9 +75,30 @@ config or access tokens in issue reports.
    `tools/restore_bg20_eboot.ps1`. Do not retry crashes with GAME
    auto-start, and do not deploy any new PRX for this test.
 
-**Status:** Both directions implemented in source on the BG-22 branch.
-GitHub source changed only; PSP cross-compiler build, Spotify API
-authorization, and PSP hardware interoperability are **not yet verified**.
+**Hardware status (3 December 2026):** The original BG-22 EBOOT was built
+successfully on Windows/PSPDEV and booted on the PSP-3000. The desktop Spotify
+Connect picker **did list PSP-3000**. Selecting it caused brief audible PSP
+playback, but the desktop remained at "Connecting", the desktop's current
+track did not transfer (PSP played the **first playlist track**), and PSP
+audio later stopped. Thus, device discovery and initial audio activation
+are confirmed; seamless Connect handoff is **not** confirmed.
+
+**Follow-up source fix (awaiting rebuild/hardware test):**
+- `spotify/connect.c` now resolves the exact incoming `Playback.current_track`
+  by URI or, when URI is empty, by 16-byte GID (22-digit Spotify base62).
+- Missing tracks in the first context page are inserted as the exact track
+  before playback; if the transfer has no resolvable track, no first-song
+  fallback occurs. Explicit PLAY commands retain the normal first-song
+  fallback when no track is specified.
+- Preserve a sane sender playback position; reject invalid timestamp jumps.
+- `debug = on` in PSPotify's `settings.ini` records `CONNECT: state OK`
+  and cluster ownership transitions without bearer tokens. The log is
+  needed to diagnose the remaining desktop "Connecting" state and subsequent
+  audio stop; do not assume this patch fixes those issues.
+
+No GAME/USER PRX changes are included in the follow-up patch. After a
+successful EBOOT-only build, use the existing backup installer. Do not
+repeatedly trigger playback transfers during a crash, or share credentials.
 
 Official references:
 - https://developer.spotify.com/documentation/web-api/reference/get-a-users-available-devices
