@@ -15,6 +15,8 @@
 #include <pspkernel.h>
 #include <pspdisplay.h>
 #include <pspiofilemgr.h>
+#include <pspsysmem.h>
+#include <string.h>
 #include <pspsdk.h>
 #include <pspthreadman.h>
 #include <pspintrman.h>
@@ -99,6 +101,25 @@ static volatile unsigned worker_heartbeat_us;
 static volatile unsigned state_revision;
 static unsigned last_poll_revision;
 static unsigned last_poll_paint_us;
+
+/* BG-19 menu raster cache. Full PSP-screen pitch keeps the established
+ * renderer unchanged, but we copy only the menu's 304x207 rectangle
+ * to actual eDRAM. Re-rasterize only on state changes or pixel-format
+ * changes, NEVER for every GAME display flip. User partition allocation
+ * avoids a 522 KiB BSS increase in the GAME kernel PRX. */
+#define BG_MENU_X 88
+#define BG_MENU_Y 34
+#define BG_MENU_W 304
+#define BG_MENU_H 207
+#define BG_CACHE_STRIDE 480
+#define BG_CACHE_H 272
+#define BG_CACHE_BYTES (BG_CACHE_STRIDE * BG_CACHE_H * 4)
+static SceUID bg_cache_uid = -1;
+static uint8_t *bg_cache_pixels;
+static volatile int bg_cache_fmt = -1;
+static volatile int bg_cache_wanted_fmt = -1;
+static volatile int bg_cache_ready;
+static volatile unsigned bg_cache_revision;
 
 /* Optional diagnostic fallback after a GAME-specific display-hook crash.
  * ASCII "1" disables *only* the sceDisplaySetFrameBuf syscall hook.
@@ -261,7 +282,29 @@ static int paint_buffer(void *addr, int stride, int fmt)
 
     /* PSP uncached eDRAM alias: no stale CPU cache lines from our painting. */
     Canvas c = { (uint8_t *)(norm | 0x40000000u), stride, fmt };
-    draw_menu(&c);
+    if (!bg_cache_pixels) {
+        /* Fail open when PSP cannot allocate the optional user cache. */
+        draw_menu(&c);
+        return 0;
+    }
+    if (!bg_cache_ready || bg_cache_fmt != fmt) {
+        /* Only request a rebuild; never rasterize from a game syscall. */
+        bg_cache_wanted_fmt = fmt;
+        return -1;
+    }
+
+    /* The cache has 480-pixel pitch, whereas the GAME can use 480..1024.
+     * Only copy the panel; preserve the entire rest of the game frame. */
+    const unsigned bpp = fmt == 3 ? 4u : 2u;
+    const unsigned bytes_per_row = BG_MENU_W * bpp;
+    const uint8_t *src = bg_cache_pixels +
+        ((BG_MENU_Y * BG_CACHE_STRIDE) + BG_MENU_X) * bpp;
+    uint8_t *dst = c.p + ((BG_MENU_Y * stride) + BG_MENU_X) * bpp;
+    for (int row = 0; row < BG_MENU_H; ++row) {
+        memcpy(dst, src, bytes_per_row);
+        src += BG_CACHE_STRIDE * bpp;
+        dst += stride * bpp;
+    }
     return 0;
 }
 
@@ -290,6 +333,9 @@ static void paint_release(void)
 
 static int bg_set_frame_buf_hook(void *top, int stride, int fmt, int sync)
 {
+    if (visible && running && bg_cache_pixels &&
+        (bg_cache_fmt != fmt || !bg_cache_ready))
+        bg_cache_wanted_fmt = fmt;
     last_flip_us = sceKernelGetSystemTimeLow();
     ++flip_calls;
     if (visible && running && paint_claim()) {
@@ -334,6 +380,38 @@ static int poll_paint(void)
     return paint_buffer(addr, stride, fmt);
 }
 
+/* Called only from the independent overlay thread. Both rasterization
+ * and frame blit use paint_claim, so a GAME flip never sees a partially
+ * updated cache. The next flip still receives a complete old frame while
+ * the new menu state is being prepared. */
+static void update_menu_cache(int fmt)
+{
+    if (!bg_cache_pixels || fmt < 0 || fmt > 3) return;
+    const unsigned revision = state_revision;
+    if (bg_cache_ready && bg_cache_fmt == fmt &&
+        bg_cache_revision == revision)
+        return;
+    if (!paint_claim()) return;
+
+    Canvas c = { bg_cache_pixels, BG_CACHE_STRIDE, fmt };
+    draw_menu(&c);
+    bg_cache_fmt = fmt;
+    bg_cache_revision = revision;
+    bg_cache_ready = 1;
+    paint_release();
+}
+
+static int cache_display_format(void)
+{
+    void *addr = NULL;
+    int stride = 0, fmt = -1;
+    int k1 = pspSdkSetK1(0);
+    int result = sceDisplayGetFrameBuf(&addr, &stride, &fmt,
+                                      PSP_DISPLAY_SETBUF_IMMEDIATE);
+    pspSdkSetK1(k1);
+    return result >= 0 && fmt >= 0 && fmt <= 3 ? fmt : -1;
+}
+
 static int overlay_thread(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -362,6 +440,15 @@ static int overlay_thread(SceSize args, void *argp)
          * Continuously painting both paths can race the game's rendering
          * and cause overlay flicker. */
         sceDisplayWaitVblankStart();
+        /* Build from the GAME's current format outside the display hook.
+         * In poll-only mode or while the GAME is paused, query the active
+         * format instead. Nothing in this path touches Spotify sockets. */
+        if (bg_cache_pixels) {
+            int fmt = bg_cache_wanted_fmt;
+            if (!hook_installed || fmt < 0)
+                fmt = cache_display_format();
+            update_menu_cache(fmt);
+        }
         const unsigned now = sceKernelGetSystemTimeLow();
         const unsigned revision = state_revision;
         if (running && visible &&
@@ -393,6 +480,19 @@ int bg_overlay_start(void)
     last_poll_revision = 0;
     state_revision = 1;
     worker_heartbeat_us = sceKernelGetSystemTimeLow();
+    bg_cache_fmt = -1;
+    bg_cache_wanted_fmt = -1;
+    bg_cache_ready = 0;
+    bg_cache_revision = 0;
+    bg_cache_uid = sceKernelAllocPartitionMemory(
+        PSP_MEMORY_PARTITION_USER, "BG19 menu raster cache",
+        PSP_SMEM_Low, BG_CACHE_BYTES, NULL);
+    bg_cache_pixels = bg_cache_uid >= 0
+        ? (uint8_t *)sceKernelGetBlockHeadAddr(bg_cache_uid) : NULL;
+    if (!bg_cache_pixels && bg_cache_uid >= 0) {
+        sceKernelFreePartitionMemory(bg_cache_uid);
+        bg_cache_uid = -1;
+    }
     /* Default: fast incoming-framebuffer hook. For problem titles the
      * explicit poll-only switch avoids all GAME display syscall painting. */
     if (!poll_only_requested())
@@ -406,6 +506,11 @@ int bg_overlay_start(void)
                                   (void *)real_set_frame_buf);
             hook_installed = 0;
         }
+        if (bg_cache_uid >= 0) {
+            sceKernelFreePartitionMemory(bg_cache_uid);
+            bg_cache_uid = -1;
+            bg_cache_pixels = NULL;
+        }
         return -1;
     }
     if (sceKernelStartThread(draw_thread, 0, 0) < 0) {
@@ -416,6 +521,11 @@ int bg_overlay_start(void)
             sctrlHENPatchSyscall((void *)bg_set_frame_buf_hook,
                                   (void *)real_set_frame_buf);
             hook_installed = 0;
+        }
+        if (bg_cache_uid >= 0) {
+            sceKernelFreePartitionMemory(bg_cache_uid);
+            bg_cache_uid = -1;
+            bg_cache_pixels = NULL;
         }
         return -1;
     }
@@ -440,6 +550,14 @@ void bg_overlay_stop(void)
                               (void *)real_set_frame_buf);
         hook_installed = 0;
         real_set_frame_buf = NULL;
+    }
+    /* The display replacement is now removed and the independent painter
+     * has been joined. Do not free a source buffer if an in-flight syscall
+     * is still reading it; let the GAME lifecycle reclaim that partition. */
+    if (bg_cache_uid >= 0 && !painting) {
+        sceKernelFreePartitionMemory(bg_cache_uid);
+        bg_cache_uid = -1;
+        bg_cache_pixels = NULL;
     }
 }
 
