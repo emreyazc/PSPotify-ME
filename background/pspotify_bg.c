@@ -472,22 +472,14 @@ static int bg_main_thread(SceSize args, void *argp)
     const int net_probe_enabled = bg_net_probe_enabled();
     if (net_probe_enabled) bg_log("BGNET: passive probe enabled; no connection will be started");
     int enabled = bg_enabled(),paused = 0,row = 0,at = 0,invalid = 0;
-    /* XMB -> GAME automatic re-login is strictly opt-in via an EBOOT
-     * playlist choice. Defer native network init until after the GAME has
-     * settled. The first boot's first 4 seconds were already consumed
-     * above, so this gives roughly 13 seconds total boot headroom.
-     * A user can still use SELECT+START+SQUARE in manual mode. */
-    int bg_autostart_pending = bg_auto_selected();
-    /* EBOOT source selection is an explicit user action. Respect it even
-     * when the older enabled.txt switch was left at 0 by a prior GAME
-     * session; do not change any saved flags or EBOOT preferences here. */
-    if (bg_autostart_pending && !enabled) {
-        enabled = 1;
-        bg_log("BG20: GAME music temporarily enabled for XMB playlist");
-    }
-    const unsigned bg_autostart_armed_us = sceKernelGetSystemTimeLow();
-    if (bg_autostart_pending)
-        bg_log("BG20: XMB playlist armed; deferred GAME Spotify autostart");
+    /* BG-20 incident guard (2026-12-02): launch is manual again.
+     * Automatic network initialization during a GAME's initial menu
+     * transition caused a hardware shutdown on PSP-3000. Selecting an
+     * XMB playlist is still supported by the native USER worker once
+     * the in-GAME SELECT+START+SQUARE command is pressed.
+     * Do NOT auto-start networking merely because a file is present. */
+    if (bg_auto_selected())
+        bg_log("BG20 SAFE: selected XMB playlist ready; manual GAME chord required");
     int channel = -1,use_src = 0;
     int stream_active = 0;
     SceUID wav_fd = -1;
@@ -505,25 +497,6 @@ static int bg_main_thread(SceSize args, void *argp)
             bg_user_loader_poll(bg_log);
         if (net_probe_enabled && !bg_pause_active())
             bg_net_probe_poll(bg_log);
-        /* Explicitly selected before entering GAME. One attempt only:
-         * no repeated module loads, no network work during plugin boot.
-         * If another control path loaded the network worker first, skip. */
-        if (bg_autostart_pending &&
-            (unsigned)(sceKernelGetSystemTimeLow() -
-                       bg_autostart_armed_us) >= 9000000u) {
-            bg_autostart_pending = 0;
-            if (!bg_pause_active() && !bg_user_loader_network_active()) {
-                bg_log("BG20: starting selected XMB Spotify in GAME");
-                BgStreamLaunch launch;
-                if (bg_stream_bridge_prepare(&launch, bg_log))
-                    bg_user_loader_start_network_stream(bg_log,
-                                                        sizeof launch, &launch);
-                else
-                    bg_log("BG20: stream bridge unavailable; autostart skipped");
-            } else {
-                bg_log("BG20: autostart skipped; a worker or game pause active");
-            }
-        }
         const int paused_before = paused;
         const int command = bg_controls(&enabled,&paused,&row,&at,
                                         channel >= 0 || use_src || wav_fd >= 0);
