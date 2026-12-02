@@ -301,9 +301,12 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         log_code("BG19: no playable tracks; API result", count);
         goto exit;
     }
+    if (selection == 2)
+        log_code("BG20: selected XMB playlist item count", count);
 
     bg_native_player_bind(ring, stop, log_text);
     int current = 0;
+    int consecutive_failures = 0;
     while (!*stop) {
         const char *id = custom ? manual_ids[current] : liked_tracks[current].id;
         player_control control;
@@ -312,14 +315,26 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
         control.seek_ms = -1;
         log_code("BG19: starting native Spotify track index", current);
         bg_native_player_clear_direction();
-        int result = spotify_ctx_play(&native_spotify, id, &control);
+        /* A playlist may contain an unavailable/deleted/region-blocked
+         * item. Do not abandon its entire queue on one resolution error.
+         * Limit consecutive failures to one complete pass; no endless
+         * retries and no additional Spotify session or PRX launches. */
+        int result = valid_track(id)
+            ? spotify_ctx_play(&native_spotify, id, &control) : -3;
         int direction = bg_native_player_direction();
 
         if (*stop) break;
         if (result < 0) {
             log_code("BG19: native Spotify playback failed", result);
-            break; /* Fail closed; don't retry forever inside GAME. */
+            log_code("BG20: skipping unavailable track index", current);
+            if (++consecutive_failures >= count) {
+                log_text("BG20: no playable tracks in selected queue; stopping safely");
+                break;
+            }
+            current = (current + 1) % count;
+            continue;
         }
+        consecutive_failures = 0;
         log_text("BG19: native track completed or changed");
         if (direction < 0)
             current = (current + count - 1) % count;
