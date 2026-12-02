@@ -61,10 +61,8 @@ def stage_portable_me_dependencies():
         matches = [
             i for i in range(len(lines) - 2)
             if lines[i].strip() == python_command
-            and lines[i + 1].strip() ==
-            "${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx"
-            and lines[i + 2].strip() ==
-            "${CMAKE_CURRENT_BINARY_DIR}/embedded.c"
+            and lines[i + 1].strip() == "${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx"
+            and lines[i + 2].strip() == "${CMAKE_CURRENT_BINARY_DIR}/embedded.c"
         ]
         replaced = len(matches)
         if replaced == 1:
