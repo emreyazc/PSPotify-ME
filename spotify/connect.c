@@ -472,6 +472,42 @@ static int load_context(const char *uri)
     return n;
 }
 
+/* Spotify's ContextTrack may omit uri and send only a 16-byte GID.
+ * The inverse of spotify_base62_to_gid is a fixed-length big-endian
+ * base-256 to base-62 conversion; do not guess a track from its list index. */
+static void gid_to_track_uri(const uint8_t gid[16], char uri[64])
+{
+    static const char digits[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    uint8_t bytes[16];
+    char id[23];
+    memcpy(bytes, gid, sizeof bytes);
+    for (int k = 21; k >= 0; --k) {
+        unsigned int carry = 0;
+        for (int i = 0; i < 16; ++i) {
+            unsigned int value = (carry << 8) | bytes[i];
+            bytes[i] = (uint8_t)(value / 62u);
+            carry = value % 62u;
+        }
+        id[k] = digits[carry];
+    }
+    id[22] = '\0';
+    snprintf(uri, 64, "spotify:track:%s", id);
+}
+
+static int valid_track_uri(const char *uri)
+{
+    if (!uri || strncmp(uri, "spotify:track:", 14) != 0 ||
+        strlen(uri) != 36u) return 0;
+    const char *id = uri + 14;
+    for (int i = 0; i < 22; ++i) {
+        char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z'))) return 0;
+    }
+    return 1;
+}
+
 static int index_of(const char *track_uri, int count)
 {
     if (strncmp(track_uri, "spotify:track:", 14)) return -1;
@@ -484,12 +520,32 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
                           int position_ms, int paused, int shuffle, int repeat)
 {
     int n = load_context(context_uri);
-    if (n <= 0) {
-        log_printf("CONNECT: context has no playable songs\n");
-        return;
-    }
+    if (n < 0) n = 0;
     int idx = index_of(track_uri, n);
-    if (idx < 0) idx = fallback_index >= 0 && fallback_index < n ? fallback_index : 0;
+    /* Transfer may refer to a song outside the first 500 context tracks,
+     * or the context service may return no tracks. In either case use the
+     * exact song the PC sent, not the first song of the playlist. */
+    if (idx < 0 && valid_track_uri(track_uri)) {
+        int slot = n < MAX_CONNECT_TRACKS ? n++ : MAX_CONNECT_TRACKS - 1;
+        memset(&play_tracks[slot], 0, sizeof play_tracks[slot]);
+        copy_text(play_tracks[slot].id, sizeof play_tracks[slot].id,
+                  track_uri + 14, 22u);
+        spotify_sp_track_details(session->client_token, session->access_token,
+                                 &play_tracks[slot], 1);
+        idx = slot;
+        log_printf("CONNECT: exact transferred track outside loaded context\n");
+    }
+    if (n <= 0 || idx < 0) {
+        if (fallback_index < 0) {
+            log_printf("CONNECT: transfer has no resolvable current track; refusing fallback\n");
+            return;
+        }
+        if (n <= 0) {
+            log_printf("CONNECT: context has no playable songs\n");
+            return;
+        }
+        idx = fallback_index < n ? fallback_index : 0;
+    }
     connect_command c;
     memset(&c, 0, sizeof c);
     c.type = CONNECT_PLAY;
@@ -510,6 +566,7 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
 static void handle_transfer(const uint8_t *data, size_t len)
 {
     char context_uri[96] = "", track_uri[64] = "";
+    char gid_uri[64] = "";
     int64_t timestamp = 0, position = 0;
     int paused = 0, shuffle = -1, repeat = -1;
     pb_reader r;
@@ -535,10 +592,19 @@ static void handle_transfer(const uint8_t *data, size_t len)
                 if (g.field == 2 && g.wire == 0) position = (int32_t)g.varint;
                 if (g.field == 4 && g.wire == 0) paused = g.varint != 0;
                 if (g.field == 5 && g.wire == 2) {
-                    const uint8_t *uri;
-                    size_t uri_len;
-                    if (pb_find_bytes(g.data, g.len, 1, &uri, &uri_len) == 0)
-                        copy_text(track_uri, sizeof track_uri, (const char *)uri, uri_len);
+                    /* ContextTrack: uri=1, uid=2, gid=3. A desktop client
+                     * can send an empty uri but a valid GID instead. */
+                    pb_reader track;
+                    pb_field t;
+                    pb_init(&track, g.data, g.len);
+                    while (pb_next(&track, &t) == 1) {
+                        if (t.wire != 2) continue;
+                        if (t.field == 1 && t.len > 0)
+                            copy_text(track_uri, sizeof track_uri,
+                                      (const char *)t.data, t.len);
+                        if (t.field == 3 && t.len == 16u)
+                            gid_to_track_uri(t.data, gid_uri);
+                    }
                 }
             }
         } else if (f.field == 3) {      /* Session: context 2 { uri 1 } */
@@ -549,14 +615,28 @@ static void handle_transfer(const uint8_t *data, size_t len)
                 copy_text(context_uri, sizeof context_uri, (const char *)uri, uri_len);
         }
     }
-    if (!paused && timestamp > 0 && position > 0) position += now_ms() - timestamp;
-    log_printf("CONNECT: transfer (%s at %d s%s)\n", context_uri[0] ? "context" : "no context",
-               (int)(position / 1000), paused ? ", paused" : "");
-    if (!context_uri[0] || !strcmp(context_uri, "-")) {
-        if (!track_uri[0]) return;
-        copy_text(context_uri, sizeof context_uri, track_uri, strlen(track_uri));
+    if (!valid_track_uri(track_uri) && valid_track_uri(gid_uri)) {
+        copy_text(track_uri, sizeof track_uri, gid_uri, strlen(gid_uri));
+        log_printf("CONNECT: transfer current song resolved from GID\n");
     }
-    start_context(context_uri, track_uri, 0, (int)position, paused, shuffle, repeat);
+    if (!valid_track_uri(track_uri)) {
+        log_printf("CONNECT: transfer contains no valid current track (URI/GID)\n");
+        return;
+    }
+    /* Only extrapolate a recent, sane sender timestamp. An incorrect PSP
+     * clock must not produce a negative or multi-hour seek. */
+    if (!paused && timestamp > 0 && position > 0) {
+        int64_t elapsed = now_ms() - timestamp;
+        if (elapsed >= 0 && elapsed < 15000) position += elapsed;
+    }
+    if (position < 0) position = 0;
+    if (position > 2147483647ll) position = 2147483647ll;
+    log_printf("CONNECT: transfer current song resolved; position=%d ms; %s\n",
+               (int)position, paused ? "paused" : "playing");
+    if (!context_uri[0] || !strcmp(context_uri, "-"))
+        copy_text(context_uri, sizeof context_uri, track_uri, strlen(track_uri));
+    /* -1 disables the old index-zero fallback for incoming transfers. */
+    start_context(context_uri, track_uri, -1, (int)position, paused, shuffle, repeat);
 }
 
 static void handle_play(const char *json)
