@@ -425,9 +425,14 @@ static int bg_main_thread(SceSize args, void *argp)
     bg_log(bg_game_audio_available() ? "BG: game audio hooks active" :
                                       "BG: game audio hooks unavailable");
     if (bg_overlay_start() < 0) bg_log("BG: overlay draw thread failed");
-    else bg_log(bg_overlay_flip_hook_available() ?
-                "BG: display flip hook installed; synchronized overlay" :
-                "BG: no display hook, vblank polling fallback");
+    else {
+        bg_log(bg_overlay_flip_hook_available() ?
+               "BG: display flip hook installed; synchronized overlay" :
+               "BG: no display hook, vblank polling fallback");
+        bg_log(bg_overlay_cache_available() ?
+               "BG19: menu raster cache active; game flips copy prepared pixels" :
+               "BG19: menu raster cache unavailable; direct drawing fallback");
+    }
     if (bg_input_init() == 0)
         bg_log("BG: controller capture installed for game menu");
     else
