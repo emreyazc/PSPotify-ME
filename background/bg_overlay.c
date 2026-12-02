@@ -564,6 +564,7 @@ void bg_overlay_stop(void)
 /* 1 = syscall renderer was installed (not proof the game calls it);
  * 0 = poll-only fallback. This is written to status.log outside hook. */
 int bg_overlay_flip_hook_available(void) { return hook_installed; }
+int bg_overlay_cache_available(void) { return bg_cache_pixels != NULL; }
 
 void bg_overlay_heartbeat(void)
 {
