@@ -5,6 +5,7 @@
 #include "../ui/palette.h"
 #include "../ui/ui.h"
 #include "config.h"
+#include "bg_game_selection.h"
 #include "connect.h"
 #include "http.h"
 #include "tls.h"
@@ -145,7 +146,8 @@ static int queue_shown_current = -2;
 /* The song a △ menu was opened for, and what its items do. */
 enum {
     MENU_ADD, MENU_LIKE, MENU_UNLIKE, MENU_PLAY_NOW, MENU_REMOVE, MENU_PIN, MENU_UNPIN,
-    MENU_UPDATE, MENU_UPDATE_LATER, MENU_QUIT, MENU_QUIT_LATER
+    MENU_UPDATE, MENU_UPDATE_LATER, MENU_QUIT, MENU_QUIT_LATER,
+    MENU_BG_PLAYLIST, MENU_BG_LIKED
 };
 static spotify_track menu_track;
 static int menu_actions[UI_MENU_ITEMS];
@@ -2187,6 +2189,41 @@ static int is_liked(const char *id)
     return 0;
 }
 
+/* Save a plain playlist choice for BG-19 when the user later starts
+ * a PSP GAME from XMB. The EBOOT cannot keep its own USER Spotify
+ * session alive across a normal PSP loadexec/game launch.
+ * The file carries no authentication data, and never starts or
+ * changes a running GAME's network session. */
+static int save_bg_game_selection(const char *playlist_id)
+{
+    char line[40];
+    int len;
+    if (playlist_id) {
+        if (strlen(playlist_id) != 22) return -1;
+        for (int i = 0; i < 22; ++i) {
+            char v = playlist_id[i];
+            if (!((v >= '0' && v <= '9') ||
+                  (v >= 'a' && v <= 'z') ||
+                  (v >= 'A' && v <= 'Z'))) return -1;
+        }
+        len = snprintf(line, sizeof line, "PLAYLIST %s\n", playlist_id);
+    } else {
+        len = snprintf(line, sizeof line, "LIKED\n");
+    }
+    if (len <= 0 || (size_t)len >= sizeof line) return -1;
+
+    SceUID fd = sceIoOpen(SPOTIFY_BG_SELECTION_PATH,
+                         PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return -1; /* BG plugin folder must be installed. */
+    int written = sceIoWrite(fd, line, len);
+    int closed = sceIoClose(fd);
+    if (written != len || closed < 0) {
+        sceIoRemove(SPOTIFY_BG_SELECTION_PATH);
+        return -1;
+    }
+    return 0;
+}
+
 static void options_menu(const ui_event *e)
 {
     if (playlist_cat(e->category) && e->level == 0) {
@@ -2195,9 +2232,12 @@ static void options_menu(const ui_event *e)
         menu_playlist = e->category == UI_CAT_MY_PLAYLISTS
                         ? my_playlist_view[e->index] : playlist_view[e->index];
         const int on = pin_index(playlists[menu_playlist].id) >= 0;
-        const char *item = on ? "Unpin" : "Pin to the top";
-        menu_actions[0] = on ? MENU_UNPIN : MENU_PIN;
-        ui_menu_open(&xmb, &item, 1);
+        const char *items[2] = {
+            "Use for game music", on ? "Unpin" : "Pin to the top"
+        };
+        menu_actions[0] = MENU_BG_PLAYLIST;
+        menu_actions[1] = on ? MENU_UNPIN : MENU_PIN;
+        ui_menu_open(&xmb, items, 2);
         return;
     }
     const spotify_track *t = row_track(e->category, e->level, e->index);
@@ -2222,6 +2262,11 @@ static void options_menu(const ui_event *e)
         items[n] = "Save to Liked Songs";
         menu_actions[n++] = MENU_LIKE;
     }
+    if (e->category == UI_CAT_LIKED && e->level == 0 &&
+        n < UI_MENU_ITEMS) {
+        items[n] = "Use Liked Songs for games";
+        menu_actions[n++] = MENU_BG_LIKED;
+    }
     ui_menu_open(&xmb, items, n);
 }
 
@@ -2229,6 +2274,18 @@ static void menu_choice(const ui_event *e)
 {
     if (e->value < 0 || e->value >= UI_MENU_ITEMS) return;
     switch (menu_actions[e->value]) {
+    case MENU_BG_PLAYLIST:
+        if (save_bg_game_selection(playlists[menu_playlist].id) == 0)
+            ui_toast(&xmb, "Playlist saved for your next GAME");
+        else
+            ui_toast(&xmb, "Couldn't save: install BG game plugin");
+        break;
+    case MENU_BG_LIKED:
+        if (save_bg_game_selection(NULL) == 0)
+            ui_toast(&xmb, "Liked Songs saved for your next GAME");
+        else
+            ui_toast(&xmb, "Couldn't save: install BG game plugin");
+        break;
     case MENU_UPDATE:
         if (site_request(SITE_INSTALL, 0)) ui_toast(&xmb, "Downloading the update\xE2\x80\xA6");
         else ui_toast(&xmb, "Still busy: try in Settings \xE2\x86\x92 About");
