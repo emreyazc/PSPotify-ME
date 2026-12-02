@@ -4,10 +4,72 @@ Fetch pinned source dependencies and font data using the host's Python.
 Compile the dependencies and EBOOT inside one PSPDEV Docker invocation;
 the Docker image does not need Python.
 """
+import shutil
 import subprocess
 
 from build import PINS, ROOT, fetch_sources, run
 from ui_assets import psp_fonts
+
+
+def stage_portable_me_dependencies():
+    """Separate BG-20-only copies: never modify the pinned user clones.
+
+    The older pinned ME patches require Python3 at Docker/CMake configure
+    time (find_package(Python3 REQUIRED)). The pspdev Docker image used by
+    BG-19's existing builders does not provide a Python interpreter.
+    Patch only throwaway BG-20 build copies to generate the embedded
+    kcall C using cmake -P instead. Host Python remains responsible for
+    pinned source checks and font creation only.
+    """
+    stage_root = ROOT / ".deps" / "bg20-stage"
+    generator = ROOT / "tools" / "embed_prx_bg20.cmake"
+    if not generator.is_file():
+        raise RuntimeError("BG-20 portable kcall embed generator missing")
+    for name in PINS:
+        source = ROOT / ".deps" / name
+        target = stage_root / name
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(
+            source, target,
+            ignore=shutil.ignore_patterns(
+                ".git", "build", "build-*", "CMakeFiles", "__pycache__"
+            ),
+        )
+        cmake_file = target / "CMakeLists.txt"
+        original = cmake_file.read_text(encoding="utf-8")
+        python_requirement = "find_package(Python3 REQUIRED COMPONENTS Interpreter)"
+        python_command = (
+            "COMMAND ${Python3_EXECUTABLE} "
+            "${CMAKE_CURRENT_SOURCE_DIR}/embed-prx.py"
+        )
+        if original.count(python_requirement) != 1 or original.count(python_command) != 1:
+            raise RuntimeError(
+                f"{name}: pinned ME patch differs from audited version; "
+                "no PSP installation was changed"
+            )
+        portable_command = (
+            "COMMAND ${CMAKE_COMMAND} "
+            "-DINPUT=${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx "
+            "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/embedded.c "
+            "-P ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake"
+        )
+        portable = original.replace(
+            python_requirement,
+            "# BG20 staged dependency: CMake-only generator, no Docker Python"
+        ).replace(
+            python_command + "\n"
+            "          ${CMAKE_CURRENT_BINARY_DIR}/kernel/kcall.prx\n"
+            "          ${CMAKE_CURRENT_BINARY_DIR}/embedded.c",
+            portable_command,
+        ).replace(
+            "DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx.py",
+            "DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/embed-prx-bg20.cmake"
+        )
+        if portable_command not in portable or python_command in portable:
+            raise RuntimeError(f"{name}: BG-20 staged embedding replacement failed")
+        cmake_file.write_text(portable, encoding="utf-8", newline="\n")
+        shutil.copyfile(generator, target / "embed-prx-bg20.cmake")
 
 
 def main():
@@ -29,6 +91,7 @@ def main():
             subprocess.run([*cmd, "--check", "-"], input=patch_data, check=True)
             subprocess.run([*cmd, "-"], input=patch_data, check=True)
     psp_fonts()
+    stage_portable_me_dependencies()
 
 
 if __name__ == "__main__":
