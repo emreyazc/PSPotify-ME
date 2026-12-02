@@ -477,7 +477,14 @@ static int bg_main_thread(SceSize args, void *argp)
      * settled. The first boot's first 4 seconds were already consumed
      * above, so this gives roughly 13 seconds total boot headroom.
      * A user can still use SELECT+START+SQUARE in manual mode. */
-    int bg_autostart_pending = enabled && bg_auto_selected();
+    int bg_autostart_pending = bg_auto_selected();
+    /* EBOOT source selection is an explicit user action. Respect it even
+     * when the older enabled.txt switch was left at 0 by a prior GAME
+     * session; do not change any saved flags or EBOOT preferences here. */
+    if (bg_autostart_pending && !enabled) {
+        enabled = 1;
+        bg_log("BG20: GAME music temporarily enabled for XMB playlist");
+    }
     const unsigned bg_autostart_armed_us = sceKernelGetSystemTimeLow();
     if (bg_autostart_pending)
         bg_log("BG20: XMB playlist armed; deferred GAME Spotify autostart");
