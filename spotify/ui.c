@@ -147,7 +147,7 @@ static int queue_shown_current = -2;
 enum {
     MENU_ADD, MENU_LIKE, MENU_UNLIKE, MENU_PLAY_NOW, MENU_REMOVE, MENU_PIN, MENU_UNPIN,
     MENU_UPDATE, MENU_UPDATE_LATER, MENU_QUIT, MENU_QUIT_LATER,
-    MENU_BG_PLAYLIST, MENU_BG_LIKED
+    MENU_BG_PLAYLIST, MENU_BG_LIKED, MENU_BG_OFF
 };
 static spotify_track menu_track;
 static int menu_actions[UI_MENU_ITEMS];
@@ -2198,7 +2198,9 @@ static int save_bg_game_selection(const char *playlist_id)
 {
     char line[40];
     int len;
-    if (playlist_id) {
+    if (playlist_id && !playlist_id[0]) {
+        len = snprintf(line, sizeof line, "OFF\n");
+    } else if (playlist_id) {
         if (strlen(playlist_id) != 22) return -1;
         for (int i = 0; i < 22; ++i) {
             char v = playlist_id[i];
@@ -2232,12 +2234,14 @@ static void options_menu(const ui_event *e)
         menu_playlist = e->category == UI_CAT_MY_PLAYLISTS
                         ? my_playlist_view[e->index] : playlist_view[e->index];
         const int on = pin_index(playlists[menu_playlist].id) >= 0;
-        const char *items[2] = {
-            "Use for game music", on ? "Unpin" : "Pin to the top"
+        const char *items[3] = {
+            "Use for game music", "Disable game auto music",
+            on ? "Unpin" : "Pin to the top"
         };
         menu_actions[0] = MENU_BG_PLAYLIST;
-        menu_actions[1] = on ? MENU_UNPIN : MENU_PIN;
-        ui_menu_open(&xmb, items, 2);
+        menu_actions[1] = MENU_BG_OFF;
+        menu_actions[2] = on ? MENU_UNPIN : MENU_PIN;
+        ui_menu_open(&xmb, items, 3);
         return;
     }
     const spotify_track *t = row_track(e->category, e->level, e->index);
@@ -2266,6 +2270,10 @@ static void options_menu(const ui_event *e)
         n < UI_MENU_ITEMS) {
         items[n] = "Use Liked Songs for games";
         menu_actions[n++] = MENU_BG_LIKED;
+        if (n < UI_MENU_ITEMS) {
+            items[n] = "Disable game auto music";
+            menu_actions[n++] = MENU_BG_OFF;
+        }
     }
     ui_menu_open(&xmb, items, n);
 }
@@ -2274,6 +2282,12 @@ static void menu_choice(const ui_event *e)
 {
     if (e->value < 0 || e->value >= UI_MENU_ITEMS) return;
     switch (menu_actions[e->value]) {
+    case MENU_BG_OFF:
+        if (save_bg_game_selection("") == 0)
+            ui_toast(&xmb, "Automatic GAME music disabled");
+        else
+            ui_toast(&xmb, "Couldn't change GAME music selection");
+        break;
     case MENU_BG_PLAYLIST:
         if (save_bg_game_selection(playlists[menu_playlist].id) == 0)
             ui_toast(&xmb, "Playlist saved for your next GAME");
