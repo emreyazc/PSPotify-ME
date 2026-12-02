@@ -1,5 +1,25 @@
 # BG-20: PSPotify XMB selection -> native GAME Spotify (experimental)
 
+> **SAFETY HOLD — 2 December 2026 (PSP-3000):** The initial BG-20
+> automatic network startup coincided with a complete PSP shutdown as
+> Metal Slug Anthology moved from its opening graphics to the game menu.
+> No reproducible root cause has been established without device logs.
+> **Automatic GAME network startup has been disabled in source commit
+> `e124488`.** Playlist selection is preserved, but network playback
+> must now be requested manually with SELECT+START+Square **only after
+> the game has finished loading**. Existing installed BG-20 binaries are
+> NOT automatically fixed by a Git commit. Restore previous device
+> snapshot first; don't retry the auto-loading build.
+>
+> Backups confirmed by user:
+> `bg19-backups/20261202_231737` (previous GAME/USER) and
+> `bg20-eboot-backups/20261202_231737` (previous EBOOT).
+> Before starting any GAME again, collect
+> `E:/SEPLUGINS/pspotify_bg/status.log` and, if available,
+> `E:/SEPLUGINS/pspotify_bg/net-worker.log`.
+> Logs can establish how far the startup got, but absence of a log
+> is not evidence of successful initialization.
+>
 ## Target experience
 
 1. Launch the ordinary PSPotify ME EBOOT from the PSP XMB, sign in as usual.
@@ -7,9 +27,10 @@
    Choose **Use for game music**. Or, while browsing **Liked Songs**,
    highlight a song, Triangle -> **Use Liked Songs for games**.
 3. START quits EBOOT cleanly back to the XMB. Start any compatible PSP game.
-4. The BG GAME plugin waits for initial game load, then tries to start the
-   native BG Spotify USER PRX with the selected source. The GAME continues
-   running. An existing GAME BG menu can still control next/previous/pause.
+4. **Safety mode:** after the game's main menu has loaded, explicitly press
+   SELECT+START+Square to start the native BG Spotify USER PRX using the
+   chosen playlist. There is **no automatic** startup in the corrected
+   source. The in-game BG menu can still control playback.
 5. To disable automatic Spotify on future game starts, use
    **Disable game auto music** from either EBOOT context menu.
 
@@ -33,13 +54,10 @@ separate firmware-level research task, **not a feature of this release**.
 - Accepted file values: `LIKED\n`, `PLAYLIST <22-base62-id>\n`, `OFF\n`.
 - `spotify/ui.c`: writes a validated source choice using a normal PSP
   Memory Stick file; never modifies the paired `spotify.cfg`.
-- `background/pspotify_bg.c`: when a valid source is explicitly
-  selected, temporarily enables the GAME music output in memory even if
-  the older `enabled.txt` flag had been off. It arms a **one-shot delayed
-  autostart** after
-  its existing 4-second game stabilization period, and another 9 seconds
-  of GAME execution. No native network module is loaded at game boot.
-  No auto-attempt for a missing/OFF/invalid choice.
+- `background/pspotify_bg.c`: after the shutdown incident, **never starts
+  native networking automatically**. The playlist selection may be logged,
+  but only the original SELECT+START+Square GAME chord can launch the
+  network module once the user confirms the game menu has loaded.
 - `background/native_worker/native_runner.c`: reads that source only
   AFTER authenticating from the paired EBOOT configuration. Playlist IDs
   use existing `spotify_sp_tracks()`; native memory cap is unchanged.
@@ -110,13 +128,15 @@ Previous installed native GAME/USER recovery is separate:
 2. Open Playlists -> select a list -> Triangle -> Use for game music.
    Check the EBOOT toast. After exiting to XMB, USB inspect the selection
    file (contains an ordinary playlist id, NOT credentials).
-3. Launch Metal Slug Anthology; do NOT press SELECT+START+Square.
-   After GAME initial load and delayed startup, check whether native
-   Spotify plays the selected playlist automatically.
+3. Do NOT repeat the initial auto-start crash scenario. Restore the previous
+   working PRX snapshot first. After investigating the saved logs, a
+   recompiled safety build may be tested only with manual initiation
+   **after** the game has reached its own menu.
 4. Verify next/previous/pause/resume from the BG GAME menu while the
    **game's own pause menu is closed**.
-5. EBOOT -> Triangle -> Disable game auto music -> GAME: confirm no
-   automatic native network startup. An explicit manual chord still works.
+5. EBOOT -> Triangle -> Disable game auto music -> GAME: confirm that the
+   selected playlist handoff is disabled. In safety mode, no GAME auto
+   startup occurs regardless of selection; manual chord remains available.
 6. On failure, collect (no credentials):
    `E:\SEPLUGINS\pspotify_bg\status.log`
    `E:\SEPLUGINS\pspotify_bg\net-worker.log`
@@ -125,8 +145,11 @@ Previous installed native GAME/USER recovery is separate:
    support simultaneous high-memory WLAN+Spotify; fail closed rather than
    force a low-memory session.
 
-**Status:** Implemented in repository source. EBOOT and PRX compilation,
-PSP-3000 installation and GAME hardware verification are still pending.
+**Status:** User confirmed all three BG-20 files compiled and installed,
+followed by PSP-3000 power-off during game-menu transition. Hardware success
+is NOT established. Commit `e124488` removes automatic startup from GAME
+source only; rebuilding and reinstalling it is NOT the immediate action.
+Restore the previous working backups and review crash logs first.
 
 ## Host build troubleshooting: Windows PSPDEV Docker
 
