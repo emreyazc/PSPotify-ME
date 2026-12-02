@@ -6,6 +6,7 @@
 #include "native_player.h"
 #include "../../spotify/session.h"
 #include "../../spotify/config.h"
+#include "../../spotify/bg_game_selection.h"
 #include "../../spotify/http.h"
 #include "../../spotify/log.h"
 #include "../../spotify/webapi.h"
@@ -68,6 +69,35 @@ static int read_playlist(void)
         line = next + 1;
     }
     return used;
+}
+
+/* No credentials cross the EBOOT/GAME boundary. Only this selected
+ * Spotify playlist ID is shared on Memory Stick. A missing selection
+ * retains the existing manual-track / Liked Songs behavior. */
+static int read_game_selection(char selected_id[24])
+{
+    SceUID fd = sceIoOpen(SPOTIFY_BG_SELECTION_PATH, PSP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+
+    char line[48];
+    int n = sceIoRead(fd, line, (int)sizeof line - 1);
+    sceIoClose(fd);
+    if (n <= 0 || n >= (int)sizeof line - 1) return -1;
+    line[n] = 0;
+    /* One bounded ASCII line; reject unexpected second lines. */
+    char *end = strpbrk(line, "\r\n");
+    if (end) {
+        *end++ = 0;
+        while (*end == '\r' || *end == '\n') ++end;
+        if (*end) return -1;
+    }
+    if (strcmp(line, "LIKED") == 0) return 1;
+    if (strncmp(line, "PLAYLIST ", 9) == 0 &&
+        valid_track(line + 9)) {
+        memcpy(selected_id, line + 9, 23);
+        return 2;
+    }
+    return -1;
 }
 
 /* A Game Categories plugin can place PSPotify under a CAT_* folder.
@@ -231,17 +261,38 @@ void bg_native_run(BgStreamRing *ring, volatile int *stop,
     }
     log_text("BG19: Spotify session authenticated on PSP (no PC)");
 
-    int count = read_playlist();
-    const int custom = count > 0;
-    if (custom) {
-        log_code("BG19: manual track IDs loaded", count);
-    } else {
+    char selected_id[24] = {0};
+    const int selection = read_game_selection(selected_id);
+    if (selection < 0)
+        log_text("BG20: invalid GAME playlist selection; default fallback");
+    int count = 0;
+    int custom = 0;
+    if (selection == 1 || selection == 2) {
+        /* Native BG-19 was already authenticated against the paired
+         * EBOOT's Spotify account. Load only track IDs, maximum 20:
+         * reuse the proven low-memory spclient implementation. */
         count = spotify_sp_tracks(native_spotify.client_token,
                                   native_spotify.access_token,
-                                  native_spotify.cfg.username, "",
+                                  native_spotify.cfg.username,
+                                  selection == 2 ? selected_id : "",
                                   liked_tracks, (int)BG19_MAX_TRACKS);
         if (count > 0)
-            log_code("BG19: native Liked Songs loaded", count);
+            log_text(selection == 2
+                ? "BG20: selected XMB playlist tracks loaded for GAME"
+                : "BG20: XMB selected Liked Songs loaded for GAME");
+    } else {
+        count = read_playlist();
+        custom = count > 0;
+        if (custom) {
+            log_code("BG19: manual track IDs loaded", count);
+        } else {
+            count = spotify_sp_tracks(native_spotify.client_token,
+                                      native_spotify.access_token,
+                                      native_spotify.cfg.username, "",
+                                      liked_tracks, (int)BG19_MAX_TRACKS);
+            if (count > 0)
+                log_code("BG19: native Liked Songs loaded", count);
+        }
     }
     if (count <= 0) {
         log_code("BG19: no playable tracks; API result", count);
