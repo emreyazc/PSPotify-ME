@@ -25,6 +25,7 @@
 #include <pspsdk.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 PSP_MODULE_INFO("PSPotify BG", 0x1000, 1, 0);
@@ -36,6 +37,7 @@ PSP_MAIN_THREAD_ATTR(0);
 #define BG_ENABLE "ms0:/seplugins/pspotify_bg/enabled.txt"
 #define BG_MIXER "ms0:/seplugins/pspotify_bg/mixer.txt"
 #define BG_NET_PROBE "ms0:/seplugins/pspotify_bg/net-probe.txt"
+#define BG_AUDIO_DIAG "ms0:/seplugins/pspotify_bg/audio-diag.txt"
 
 /* Numbered WAV slots: next/previous shortcuts cycle through existing files.
  * The old single music.wav remains a backwards-compatible fallback. */
@@ -73,6 +75,34 @@ static void bg_log(const char *message)
 }
 
 /* Diagnostic only: the exact PSP audio return code matters. */
+/* Explicitly opt-in on hardware; keep normal playlist playback free from
+ * diagnostic filesystem writes. 1 = sample the existing GAME audio worker
+ * every 5 seconds. This does not alter its thread priority or scheduling. */
+static int bg_audio_diag_enabled(void)
+{
+    char value = 0;
+    SceUID fd = sceIoOpen(BG_AUDIO_DIAG, PSP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    int n = sceIoRead(fd, &value, 1);
+    sceIoClose(fd);
+    return n == 1 && value == '1';
+}
+
+static void bg_log_audio_diag(uint32_t min_frames, uint32_t underruns,
+                              uint32_t overruns, uint32_t gap_us,
+                              uint32_t blocking_us)
+{
+    char line[192];
+    int n = snprintf(line, sizeof line,
+                     "BGDIAG: fill_min_frames=%u underruns_delta=%u "
+                     "overruns_delta=%u max_submit_gap_us=%u "
+                     "max_audio_block_us=%u",
+                     (unsigned)min_frames, (unsigned)underruns,
+                     (unsigned)overruns, (unsigned)gap_us,
+                     (unsigned)blocking_us);
+    if (n > 0 && n < (int)sizeof line) bg_log(line);
+}
+
 static void bg_log_audio_error(int code, int use_src)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -472,6 +502,14 @@ static int bg_main_thread(SceSize args, void *argp)
     const int net_probe_enabled = bg_net_probe_enabled();
     if (net_probe_enabled) bg_log("BGNET: passive probe enabled; no connection will be started");
     int enabled = bg_enabled(),paused = 0,row = 0,at = 0,invalid = 0;
+    const int audio_diag = bg_audio_diag_enabled();
+    uint32_t diag_since_us = sceKernelGetSystemTimeLow();
+    uint32_t diag_last_end_us = 0;
+    uint32_t diag_min_frames = BG_STREAM_RING_FRAMES;
+    uint32_t diag_max_gap_us = 0, diag_max_block_us = 0;
+    uint32_t diag_old_underruns = 0, diag_old_overruns = 0;
+    if (audio_diag)
+        bg_log("BGDIAG: enabled; 5-second samples only while native stream active");
     /* BG-20 incident guard (2026-12-02): launch is manual again.
      * Automatic network initialization during a GAME's initial menu
      * transition caused a hardware shutdown on PSP-3000. Selecting an
@@ -596,11 +634,45 @@ static int bg_main_thread(SceSize args, void *argp)
                 bg_log("BGSTREAM: producer finished; WAV fallback");
                 continue;
             }
+            uint32_t submit_us = 0;
+            if (audio_diag) {
+                submit_us = sceKernelGetSystemTimeLow();
+                if (diag_last_end_us) {
+                    uint32_t gap = submit_us - diag_last_end_us;
+                    if (gap > diag_max_gap_us) diag_max_gap_us = gap;
+                }
+            }
             bg_stream_ring_pop(ring, bg_out, BG_FRAMES);
+            if (audio_diag) {
+                uint32_t fill = bg_stream_ring_available(ring);
+                if (fill < diag_min_frames) diag_min_frames = fill;
+            }
             int volume = PSP_AUDIO_VOLUME_MAX * bg_volume / 100;
             int result = use_src ?
                 sceAudioSRCOutputBlocking(volume, bg_out) :
                 sceAudioOutputBlocking(channel, volume, bg_out);
+            if (audio_diag) {
+                uint32_t end_us = sceKernelGetSystemTimeLow();
+                uint32_t block_us = end_us - submit_us;
+                if (block_us > diag_max_block_us) diag_max_block_us = block_us;
+                diag_last_end_us = end_us;
+                if ((uint32_t)(end_us - diag_since_us) >= 5000000u) {
+                    uint32_t underruns = ring->underruns;
+                    uint32_t overruns = ring->overruns;
+                    bg_log_audio_diag(diag_min_frames,
+                                      underruns - diag_old_underruns,
+                                      overruns - diag_old_overruns,
+                                      diag_max_gap_us, diag_max_block_us);
+                    diag_old_underruns = underruns;
+                    diag_old_overruns = overruns;
+                    diag_min_frames = BG_STREAM_RING_FRAMES;
+                    diag_max_gap_us = diag_max_block_us = 0;
+                    /* Diagnostic log I/O is intentionally outside the audio
+                     * call and affects at most one sample per 5 seconds. */
+                    diag_last_end_us = sceKernelGetSystemTimeLow();
+                    diag_since_us = diag_last_end_us;
+                }
+            }
             if (result < 0) {
                 bg_log_audio_error(result, use_src);
                 stream_active = 0;
