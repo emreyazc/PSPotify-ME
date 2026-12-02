@@ -11,8 +11,28 @@ if ($LASTEXITCODE -ne 0) {
 
 $log = Join-Path $root "bg20_eboot_compile.log"
 $volume = "$root" + ":/workspace"
-$output = @(docker run --rm -v $volume -w /workspace pspdev/pspdev:latest sh tools/build_bg20_eboot.sh 2>&1)
-$exitCode = $LASTEXITCODE
+
+# Windows Git can check out .sh files with CRLF. Docker's /bin/sh reads
+# the mounted file as-is, so the CR after "set -eu" becomes an illegal
+# option. Create a temporary BOM-free LF copy, run it, and always remove it.
+# Do not modify the tracked .sh file or the user's Git working tree.
+$shellSource = Join-Path $root "tools\build_bg20_eboot.sh"
+$shellTempName = "bg20_eboot_docker_lf_$PID.sh"
+$shellTemp = Join-Path $root $shellTempName
+$original = [System.IO.File]::ReadAllText($shellSource)
+$normalized = $original.Replace("`r`n", "`n").Replace("`r", "`n")
+[System.IO.File]::WriteAllText(
+    $shellTemp, $normalized, (New-Object System.Text.UTF8Encoding($false))
+)
+try {
+    $output = @(docker run --rm -v $volume -w /workspace pspdev/pspdev:latest sh "/workspace/$shellTempName" 2>&1)
+    $exitCode = $LASTEXITCODE
+}
+finally {
+    if (Test-Path -LiteralPath $shellTemp) {
+        Remove-Item -LiteralPath $shellTemp -Force
+    }
+}
 $lines = @($output | ForEach-Object { $_.ToString() })
 $lines | Set-Content -Path $log -Encoding UTF8
 $lines | Select-Object -Last 50 | ForEach-Object { Write-Host $_ }
