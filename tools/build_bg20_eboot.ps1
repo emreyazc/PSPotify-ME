@@ -24,21 +24,30 @@ $normalized = $original.Replace("`r`n", "`n").Replace("`r", "`n")
 [System.IO.File]::WriteAllText(
     $shellTemp, $normalized, (New-Object System.Text.UTF8Encoding($false))
 )
+# In Windows PowerShell 5.1, native stderr becomes NativeCommandError.
+# With ErrorActionPreference=Stop it throws at the FIRST CMake error and
+# prevents the complete log from being written. Temporarily allow normal
+# native command errors, capture both streams, then restore strict mode.
+$previousPreference = $ErrorActionPreference
 try {
+    $ErrorActionPreference = "Continue"
     $output = @(docker run --rm -v $volume -w /workspace pspdev/pspdev:latest sh "/workspace/$shellTempName" 2>&1)
     $exitCode = $LASTEXITCODE
 }
 finally {
+    $ErrorActionPreference = $previousPreference
     if (Test-Path -LiteralPath $shellTemp) {
         Remove-Item -LiteralPath $shellTemp -Force
     }
 }
 $lines = @($output | ForEach-Object { $_.ToString() })
 $lines | Set-Content -Path $log -Encoding UTF8
-$lines | Select-Object -Last 50 | ForEach-Object { Write-Host $_ }
 if ($exitCode -ne 0) {
-    throw "BG-20 EBOOT compilation failed (exit=$exitCode); see $log. DO NOT INSTALL."
+    $lines | Select-Object -Last 100 | ForEach-Object { Write-Host $_ }
+    Write-Host "Full PSP/CMake output: $log" -ForegroundColor Yellow
+    throw "BG-20 EBOOT compilation failed (exit=$exitCode); DO NOT INSTALL."
 }
+$lines | Select-Object -Last 50 | ForEach-Object { Write-Host $_ }
 if ($lines -match 'stubs out of order|could not fixup imports') {
     throw "BG-20 unsafe PSP import diagnostics. DO NOT INSTALL."
 }
