@@ -151,6 +151,33 @@ is NOT established. Commit `e124488` removes automatic startup from GAME
 source only; rebuilding and reinstalling it is NOT the immediate action.
 Restore the previous working backups and review crash logs first.
 
+
+## BG-20 SAFE hardware update (3 December 2026)
+
+- PSP-3000 + ARK-5 + Metal Slug Anthology: manual SELECT+START+Square
+  starts native Spotify after the game has loaded; selecting playlist
+  `0H4QrgKVCWw2ret4UDjoGC` through the EBOOT was confirmed to play
+  songs from the selected list. The crash-inducing GAME boot autostart
+  remains disabled. 
+- Some Spotify playlist tracks returned -1 from resolution. The native
+  worker now skips failed entries only for explicitly selected XMB queues,
+  ending after one full consecutive failed pass rather than aborting the
+  whole playlist after the first bad track; verified on hardware.
+- Known open issue: the Spotify stream sounds steady during actual gameplay,
+  stutters while the game's **own** pause/menu is open (without the PSPotify
+  overlay), and immediately recovers when the game menu closes. Root cause
+  undetermined: audio-channel contention, GAME worker scheduling and
+  native decode starvation remain hypotheses.
+- Experimental optional instrumentation (commit `e7fde96`): set ASCII
+  `1` in `ms0:/seplugins/pspotify_bg/audio-diag.txt` and install a freshly
+  compiled GAME PRX. During streaming the GAME audio worker writes one
+  `BGDIAG` line approximately every 5 seconds to `status.log` including
+  min ring fill, underrun/overrun deltas, maximum time between audio submits,
+  and maximum blocking audio-call duration. This is a diagnostic build,
+  not a playback fix; filesystem logging itself may disturb timing.
+  Remove the file (or set 0) and restart the game to disable it.
+  Keep the already confirmed working GAME/USER PRX pair backed up.
+
 ## Host build troubleshooting: Windows PSPDEV Docker
 
 Verified by user on Windows Python 3.13: `fonttools 4.69.1` can subset
