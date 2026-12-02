@@ -125,6 +125,34 @@ int spotify_sp_search(const char *client_token, const char *access_token,
 int spotify_sp_track_details(const char *client_token, const char *access_token,
                              spotify_track *tracks, int count);
 
+/* BG-21: outbound Spotify Connect controller (no GAME plugin, no Windows
+ * companion). Uses the account's scoped Web API Bearer token. Existing
+ * spclient playback and inbound PSP Connect are independent.
+ * API errors return negative HTTP status (e.g. -401, -403, -429). */
+#define SPOTIFY_REMOTE_MAX_DEVICES 8
+typedef struct {
+    char id[96];
+    char name[96];
+    char type[24];
+    int active;
+    int restricted;
+    int volume;                 /* -1 when unknown */
+} spotify_remote_device;
+
+enum {
+    SPOTIFY_REMOTE_RESUME = 1,
+    SPOTIFY_REMOTE_PAUSE,
+    SPOTIFY_REMOTE_NEXT,
+    SPOTIFY_REMOTE_PREV,
+    SPOTIFY_REMOTE_VOLUME
+};
+/* Return 0..max devices, or negative HTTP/transport error. */
+int spotify_remote_devices(const char *bearer, spotify_remote_device *out, int max);
+/* Target device only; never affects the PSP's local audio queue.
+ * Returns 204 on a successful Spotify player command. */
+int spotify_remote_command(const char *bearer, const char *device_id,
+                           int command, int volume_percent);
+
 /* All functions in this module share one response buffer; this makes them
  * safe to call from the UI and player threads. Call once at startup. */
 void spotify_webapi_init(void);
