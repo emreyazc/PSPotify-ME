@@ -836,7 +836,7 @@ static void remote_rebuild_rows(void)
     copy_text(row->title, sizeof row->title, ui_tr("PSP receiver"));
     copy_text(row->subtitle, sizeof row->subtitle,
               ui_tr(prefs[PREF_CONNECT]
-                    ? (connect_online() ? "Visible in Spotify apps"
+                    ? (connect_online() ? "Registered with Spotify Connect"
                                         : "Connecting to Spotify Connect")
                     : "Press X to enable receiver"));
     row->icon = ICON_CAST;
