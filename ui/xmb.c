@@ -23,7 +23,7 @@ const char *ui_tr(const char *english)
         { "PSP receiver", "PSP alıcısı" },
         { "Press X to enable receiver", "Alıcıyı açmak için X'e bas" },
         { "Connecting to Spotify Connect", "Spotify Connect'e bağlanıyor" },
-        { "Visible in Spotify apps", "Spotify uygulamalarında görünüyor" },
+        { "Registered with Spotify Connect", "Spotify Connect'e kaydedildi" },
         { "Receiver enabled", "PSP alıcısı açıldı" },
         { "Receiver disabled", "PSP alıcısı kapatıldı" },
         { "Transfer playback here", "Müziği bu cihaza aktar" },
