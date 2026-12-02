@@ -1431,3 +1431,140 @@ int spotify_storage_resolve(const char *client_token, const char *access_token,
     unlock();
     return r;
 }
+
+
+/* ---------------------------------------------------- BG-21 remote devices */
+/* Official Web API, separate from spclient's protocol. This is a controller:
+ * the Spotify desktop application remains the playback engine. */
+static int remote_auth_headers(const char *bearer)
+{
+    if (!bearer || !bearer[0] || strlen(bearer) > 1200u) return -1;
+    /* Bearer is obtained from Spotify, never a user-supplied URL or command.
+     * Reject CR/LF anyway, to avoid header injection on corrupt config. */
+    if (strchr(bearer, '\r') || strchr(bearer, '\n')) return -1;
+    int n = snprintf(headers, sizeof headers,
+                     "Accept: application/json\r\n"
+                     "Authorization: Bearer %s\r\n", bearer);
+    return n > 0 && n < (int)sizeof headers ? 0 : -1;
+}
+
+static int remote_json_bool(const char *object, const char *field)
+{
+    char pattern[48];
+    if (snprintf(pattern, sizeof pattern, "\"%s\"", field) >= (int)sizeof pattern)
+        return 0;
+    const char *p = strstr(object, pattern);
+    if (!p) return 0;
+    p = strchr(p, ':');
+    if (!p) return 0;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    return strncmp(p, "true", 4) == 0;
+}
+
+/* Find object boundaries without interpreting embedded braces in quoted
+ * names. Consume only a bounded, complete object before calling the flat
+ * property helpers; nested or unrelated objects cannot bleed into it. */
+static const char *remote_json_object_end(const char *p)
+{
+    int depth = 0, quoted = 0, escaped = 0;
+    for (; *p; ++p) {
+        char ch = *p;
+        if (quoted) {
+            if (escaped) escaped = 0;
+            else if (ch == '\\') escaped = 1;
+            else if (ch == '"') quoted = 0;
+        } else if (ch == '"') quoted = 1;
+        else if (ch == '{') ++depth;
+        else if (ch == '}' && --depth == 0) return p + 1;
+    }
+    return NULL;
+}
+
+int spotify_remote_devices(const char *bearer, spotify_remote_device *out, int max)
+{
+    if (!out || max <= 0 || max > SPOTIFY_REMOTE_MAX_DEVICES) return -1;
+    memset(out, 0, (size_t)max * sizeof *out);
+    lock();
+    if (remote_auth_headers(bearer) < 0) { unlock(); return -401; }
+    size_t len = 0;
+    int status = request_all("GET", "https://api.spotify.com/v1/me/player/devices",
+                             headers, NULL, 0, &len);
+    if (status != 200) {
+        log_printf("REMOTE: device list HTTP %d (no credentials logged)\n", status);
+        unlock();
+        return status > 0 ? -status : status;
+    }
+    const char *p = strstr((const char *)resp_buf, "\"devices\"");
+    p = p ? strchr(p, '[') : NULL;
+    if (!p) { unlock(); return -22; }
+    ++p;
+    int count = 0;
+    while (*p && *p != ']' && count < max) {
+        while (*p == ' ' || *p == '\r' || *p == '\n' || *p == ',' || *p == '\t') ++p;
+        if (*p == ']') break;
+        if (*p != '{') { unlock(); return -22; }
+        const char *end = remote_json_object_end(p);
+        if (!end || end - p > 1023) { unlock(); return -22; }
+        char object[1024];
+        memcpy(object, p, (size_t)(end - p));
+        object[end - p] = 0;
+        spotify_remote_device device;
+        memset(&device, 0, sizeof device);
+        device.volume = (int)flat_json_int(object, "volume_percent", -1);
+        device.active = remote_json_bool(object, "is_active");
+        device.restricted = remote_json_bool(object, "is_restricted");
+        if (flat_json_string(object, "id", device.id, sizeof device.id) == 0 &&
+            flat_json_string(object, "name", device.name, sizeof device.name) == 0 &&
+            device.id[0]) {
+            if (flat_json_string(object, "type", device.type, sizeof device.type) < 0)
+                strcpy(device.type, "device");
+            out[count++] = device;
+        }
+        p = end;
+    }
+    log_printf("REMOTE: device list result %d devices\n", count);
+    unlock();
+    return count;
+}
+
+int spotify_remote_command(const char *bearer, const char *device_id,
+                           int command, int volume_percent)
+{
+    if (!device_id || !*device_id || strlen(device_id) >= 96u) return -1;
+    /* Restrict URL query parameter to Spotify's ordinary opaque device IDs. */
+    for (const char *p = device_id; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
+            return -1;
+    const char *method = NULL, *endpoint = NULL;
+    switch (command) {
+    case SPOTIFY_REMOTE_RESUME: method = "PUT"; endpoint = "play"; break;
+    case SPOTIFY_REMOTE_PAUSE: method = "PUT"; endpoint = "pause"; break;
+    case SPOTIFY_REMOTE_NEXT: method = "POST"; endpoint = "next"; break;
+    case SPOTIFY_REMOTE_PREV: method = "POST"; endpoint = "previous"; break;
+    case SPOTIFY_REMOTE_VOLUME:
+        if (volume_percent < 0 || volume_percent > 100) return -1;
+        method = "PUT"; endpoint = "volume"; break;
+    default: return -1;
+    }
+    char url[256];
+    int n;
+    if (command == SPOTIFY_REMOTE_VOLUME)
+        n = snprintf(url, sizeof url,
+                     "https://api.spotify.com/v1/me/player/volume?volume_percent=%d&device_id=%s",
+                     volume_percent, device_id);
+    else
+        n = snprintf(url, sizeof url,
+                     "https://api.spotify.com/v1/me/player/%s?device_id=%s",
+                     endpoint, device_id);
+    if (n <= 0 || n >= (int)sizeof url) return -1;
+    lock();
+    if (remote_auth_headers(bearer) < 0) { unlock(); return -401; }
+    size_t len = 0;
+    int status = request_all(method, url, headers, NULL, 0, &len);
+    /* No response body, device id, token, or URL is written to logs. */
+    log_printf("REMOTE: command %d HTTP %d\n", command, status);
+    unlock();
+    return status;
+}
