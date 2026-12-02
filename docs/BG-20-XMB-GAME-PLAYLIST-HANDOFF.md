@@ -1,0 +1,127 @@
+# BG-20: PSPotify XMB selection -> native GAME Spotify (experimental)
+
+## Target experience
+
+1. Launch the ordinary PSPotify ME EBOOT from the PSP XMB, sign in as usual.
+2. In **Playlists / My Playlists** highlight a playlist and press Triangle.
+   Choose **Use for game music**. Or, while browsing **Liked Songs**,
+   highlight a song, Triangle -> **Use Liked Songs for games**.
+3. START quits EBOOT cleanly back to the XMB. Start any compatible PSP game.
+4. The BG GAME plugin waits for initial game load, then tries to start the
+   native BG Spotify USER PRX with the selected source. The GAME continues
+   running. An existing GAME BG menu can still control next/previous/pause.
+5. To disable automatic Spotify on future game starts, use
+   **Disable game auto music** from either EBOOT context menu.
+
+**This is not yet gapless continuous playback across EBOOT -> XMB -> GAME.**
+PSP loadexec unloads the EBOOT USER session. On first implementation the
+GAME worker reinitializes Wi-Fi, signs in independently with the EBOOT's
+existing paired credentials, and resumes the SELECTED PLAYLIST from its
+first track. No private credentials are ever transferred. After background
+re-login, the track/audio stream behaves as in BG-19 (which was heard on
+PSP-3000 while Metal Slug Anthology was running).
+
+This follows ARK's separate VSH (XMB) and GAME plugin runlevels. An eventual
+true continuous session would require a proven persistent service across
+loadexec and a carefully managed network/audio lifecycle; that is a
+separate firmware-level research task, **not a feature of this release**.
+
+## Source and safety contract
+
+- Shared ASCII handoff:
+  `ms0:/seplugins/pspotify_bg/selected-playlist.txt`
+- Accepted file values: `LIKED\n`, `PLAYLIST <22-base62-id>\n`, `OFF\n`.
+- `spotify/ui.c`: writes a validated source choice using a normal PSP
+  Memory Stick file; never modifies the paired `spotify.cfg`.
+- `background/pspotify_bg.c`: only when the music enable flag is already
+  on and source choice is valid, arms a **one-shot delayed autostart** after
+  its existing 4-second game stabilization period, and another 9 seconds
+  of GAME execution. No native network module is loaded at game boot.
+  No auto-attempt for a missing/OFF/invalid choice.
+- `background/native_worker/native_runner.c`: reads that source only
+  AFTER authenticating from the paired EBOOT configuration. Playlist IDs
+  use existing `spotify_sp_tracks()`; native memory cap is unchanged.
+  At present the selected playlist's **first up to 20 playable tracks**
+  are considered. Very large playlists may still exceed the native
+  spclient response buffer; future paged loading is planned.
+- With NO handoff selection, a manual SELECT+START+Square still starts
+  the previous BG-19 behavior (native-tracks.txt, else Liked Songs).
+  OFF disables *autostart*, not that explicit manual trigger.
+- Existing BG-19 `pause-game.txt=0` remains required for safety.
+  Never suspend all USER threads while native Spotify is playing.
+- Normal GAME menu (L+R+Triangle) remains optional. The user can control
+  Spotify with the existing menu, but the nested GAME+BG menu stutter is
+  **not proven fixed**; avoid opening both menus simultaneously until
+  separately validated.
+- ARK Force +16MiB/high memory remains necessary for the tested setup.
+
+## Build (Windows host; PSPDEV Docker)
+
+This stage modifies **both** EBOOT and GAME/native PRX, so build all three.
+The scripts are experimental and do not overwrite the PSP during build:
+
+```powershell
+cd D:\Projects\PSPotify-ME
+git pull --ff-only origin feature/bg19-native-spotify
+.\tools\build_bg20_eboot.ps1
+.\tools\build_bg19_native.ps1
+.\tools\build_bg19_game.ps1
+```
+
+`build_bg20_eboot.ps1` uses the Windows host Python for the pinned
+source/font preparation; a single Docker invocation compiles and installs
+both pinned Media Engine dependencies inside that temporary container,
+then compiles EBOOT. It creates `build-bg20/EBOOT.PBP`.
+**Any build failure means DO NOT INSTALL; use the compile log.**
+No build command edits the PSP's `spotify.cfg`.
+
+Exit PSPotify and any game before USB mounting PSP as E:.
+Install the paired GAME/USER plugins with the existing snapshot installer,
+then install the EBOOT separately:
+
+```powershell
+.\tools\install_bg19_native.ps1
+.\tools\install_bg20_eboot.ps1
+```
+
+`install_bg20_eboot.ps1` backs up the device's **existing**
+`E:\PSP\GAME\CAT_Araclar\PSPOTIFY\EBOOT.PBP`, copies the experimental
+EBOOT with SHA-256 verification and does not touch any Spotify credentials,
+user settings, or normal installed themes. Previous EBOOT recovery:
+
+```powershell
+.\tools\restore_bg20_eboot.ps1
+```
+
+Previous installed native GAME/USER recovery is separate:
+
+```powershell
+.\tools\restore_bg19_previous.ps1
+```
+
+**DO NOT** confuse these with the very first BG-18 fallback snapshot.
+
+## Hardware acceptance checks
+
+1. Standalone PSPotify EBOOT opens exactly as before and still signs in
+   with the pre-existing account automatically; no new QR pairing.
+2. Open Playlists -> select a list -> Triangle -> Use for game music.
+   Check the EBOOT toast. After exiting to XMB, USB inspect the selection
+   file (contains an ordinary playlist id, NOT credentials).
+3. Launch Metal Slug Anthology; do NOT press SELECT+START+Square.
+   After GAME initial load and delayed startup, check whether native
+   Spotify plays the selected playlist automatically.
+4. Verify next/previous/pause/resume from the BG GAME menu while the
+   **game's own pause menu is closed**.
+5. EBOOT -> Triangle -> Disable game auto music -> GAME: confirm no
+   automatic native network startup. An explicit manual chord still works.
+6. On failure, collect (no credentials):
+   `E:\SEPLUGINS\pspotify_bg\status.log`
+   `E:\SEPLUGINS\pspotify_bg\net-worker.log`
+   Do not perform repeated power-off/crash tests.
+7. Try another game only after the first set passes. Some games will not
+   support simultaneous high-memory WLAN+Spotify; fail closed rather than
+   force a low-memory session.
+
+**Status:** Implemented in repository source. EBOOT and PRX compilation,
+PSP-3000 installation and GAME hardware verification are still pending.
