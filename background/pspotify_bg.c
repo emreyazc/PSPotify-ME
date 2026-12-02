@@ -20,6 +20,7 @@
 #include "bg_overlay.h"
 #include "bg_input.h"
 #include "bg_pause.h"
+#include "../spotify/bg_game_selection.h"
 #include <pspthreadman.h>
 #include <pspsdk.h>
 #include <stdint.h>
@@ -135,6 +136,31 @@ static int bg_net_probe_enabled(void)
     int size = sceIoRead(fd, &value, 1);
     sceIoClose(fd);
     return size == 1 && value == '1';
+}
+
+/* An explicit choice made inside the standalone PSPotify EBOOT enables
+ * opt-in GAME autostart. Missing, OFF or malformed files do nothing.
+ * This carries only a playlist ID; EBOOT's USER session is NOT inherited
+ * by the GAME (the native Spotify worker authenticates independently). */
+static int bg_auto_selected(void)
+{
+    char text[48];
+    SceUID fd = sceIoOpen(SPOTIFY_BG_SELECTION_PATH, PSP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    int n = sceIoRead(fd, text, (int)sizeof text - 1);
+    sceIoClose(fd);
+    if (n <= 0 || n >= (int)sizeof text - 1) return 0;
+    text[n] = 0;
+    if (n == 6 && memcmp(text, "LIKED\n", 6) == 0) return 1;
+    if (n != 32 || memcmp(text, "PLAYLIST ", 9) != 0 ||
+        text[31] != '\n') return 0;
+    for (int i = 9; i < 31; ++i) {
+        const char ch = text[i];
+        if (!((ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'z') ||
+              (ch >= 'A' && ch <= 'Z'))) return 0;
+    }
+    return 1;
 }
 
 static int bg_enabled(void)
@@ -446,6 +472,15 @@ static int bg_main_thread(SceSize args, void *argp)
     const int net_probe_enabled = bg_net_probe_enabled();
     if (net_probe_enabled) bg_log("BGNET: passive probe enabled; no connection will be started");
     int enabled = bg_enabled(),paused = 0,row = 0,at = 0,invalid = 0;
+    /* XMB -> GAME automatic re-login is strictly opt-in via an EBOOT
+     * playlist choice. Defer native network init until after the GAME has
+     * settled. The first boot's first 4 seconds were already consumed
+     * above, so this gives roughly 13 seconds total boot headroom.
+     * A user can still use SELECT+START+SQUARE in manual mode. */
+    int bg_autostart_pending = enabled && bg_auto_selected();
+    const unsigned bg_autostart_armed_us = sceKernelGetSystemTimeLow();
+    if (bg_autostart_pending)
+        bg_log("BG20: XMB playlist armed; deferred GAME Spotify autostart");
     int channel = -1,use_src = 0;
     int stream_active = 0;
     SceUID wav_fd = -1;
@@ -463,6 +498,25 @@ static int bg_main_thread(SceSize args, void *argp)
             bg_user_loader_poll(bg_log);
         if (net_probe_enabled && !bg_pause_active())
             bg_net_probe_poll(bg_log);
+        /* Explicitly selected before entering GAME. One attempt only:
+         * no repeated module loads, no network work during plugin boot.
+         * If another control path loaded the network worker first, skip. */
+        if (bg_autostart_pending &&
+            (unsigned)(sceKernelGetSystemTimeLow() -
+                       bg_autostart_armed_us) >= 9000000u) {
+            bg_autostart_pending = 0;
+            if (!bg_pause_active() && !bg_user_loader_network_active()) {
+                bg_log("BG20: starting selected XMB Spotify in GAME");
+                BgStreamLaunch launch;
+                if (bg_stream_bridge_prepare(&launch, bg_log))
+                    bg_user_loader_start_network_stream(bg_log,
+                                                        sizeof launch, &launch);
+                else
+                    bg_log("BG20: stream bridge unavailable; autostart skipped");
+            } else {
+                bg_log("BG20: autostart skipped; a worker or game pause active");
+            }
+        }
         const int paused_before = paused;
         const int command = bg_controls(&enabled,&paused,&row,&at,
                                         channel >= 0 || use_src || wav_fd >= 0);
