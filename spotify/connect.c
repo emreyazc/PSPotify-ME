@@ -40,6 +40,9 @@ static spotify_track play_tracks[MAX_CONNECT_TRACKS];
 static connect_status status_now, status_sent;
 static volatile unsigned int status_seq;
 static unsigned int status_sent_seq;
+/* Use monotonic time for retry throttling, not the corrected Spotify clock. */
+static SceInt64 next_state_attempt_us;
+static unsigned int state_retry_seconds;
 static int64_t sent_at_ms, started_playing_at;
 static int last_server_owner = -1; /* -1 missing, 0 empty, 1 PSP, 2 other */
 static char connect_session_id[33]; /* 32 hex chars, stable across WS reconnects */
@@ -935,7 +938,12 @@ static void handle_message(char *json)
                        (unsigned int)strlen(json));
         return;
     }
-    log_printf("CONNECT: message %s (%u bytes)\n", uri, (unsigned int)strlen(json));
+    /* The pusher URI embeds connection identifiers. Do not log them. */
+    if (!strncmp(uri, "hm://pusher/v1/connections/", 27))
+        log_printf("CONNECT: pusher connection message (%u bytes)\n",
+                   (unsigned int)strlen(json));
+    else
+        log_printf("CONNECT: message %s (%u bytes)\n", uri, (unsigned int)strlen(json));
     if (!strncmp(uri, "hm://pusher/v1/connections/", 27)) {
         if (json_str(json, "Spotify-Connection-Id", connection_id, sizeof connection_id) > 0) {
             int st = put_state(3);      /* NEW_DEVICE */
@@ -1099,7 +1107,8 @@ static void run_dealer(void)
             last_ping = now;
         }
         /* Publish what the UI plays, at most twice a second. */
-        if (online && status_seq != status_sent_seq && now_ms() - sent_at_ms > 500) {
+        if (online && status_seq != status_sent_seq &&
+            now >= next_state_attempt_us && now_ms() - sent_at_ms > 500) {
             unsigned int publishing_seq = status_seq;
             if (status_changed()) {
                 /* Only mark a status as published once Spotify accepted it.
@@ -1107,10 +1116,21 @@ static void run_dealer(void)
                 int reason = status_sent.active && !status_now.active
                            ? 7 /* BECAME_INACTIVE */ : 4 /* PLAYER_STATE_CHANGED */;
                 int st = put_state(reason);
-                if (st == 200 || (reason == 7 && st == 204))
+                if ((reason == 7 && st == 204) || (reason != 7 && st == 200)) {
                     status_sent_seq = publishing_seq;
-                else
-                    sent_at_ms = now_ms(); /* avoid tight retries on HTTP failure */
+                    next_state_attempt_us = 0;
+                    state_retry_seconds = 0;
+                } else {
+                    /* A failed HTTP request is not a published state. Back
+                     * off without changing the last successful timestamp. */
+                    state_retry_seconds = state_retry_seconds
+                        ? state_retry_seconds * 2u : 2u;
+                    if (state_retry_seconds > 30u) state_retry_seconds = 30u;
+                    next_state_attempt_us = sceKernelGetSystemTimeWide() +
+                        (SceInt64)state_retry_seconds * 1000000ll;
+                    log_printf("CONNECT: state retry delayed %u s\n",
+                               state_retry_seconds);
+                }
             } else {
                 status_sent_seq = publishing_seq;
             }
@@ -1160,6 +1180,8 @@ void connect_start(spotify_ctx *ctx, const char *name)
     last_command_id = 0;
     last_command_device[0] = '\0';
     status_sent_seq = 0;
+    next_state_attempt_us = 0;
+    state_retry_seconds = 0;
     memset(&status_sent, 0, sizeof status_sent);
     quit = 0;
     thread = sceKernelCreateThread("connect", connect_thread, 0x30, 0x10000, 0, NULL);
