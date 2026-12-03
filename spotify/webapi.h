@@ -113,6 +113,10 @@ int spotify_sp_put_state(const char *client_token, const char *access_token,
                          const char *device_id, const char *connection_id,
                          const uint8_t *body, size_t body_len,
                          uint8_t *reply, size_t reply_cap, size_t *reply_len);
+/* Explicitly relinquish Connect ownership (PUT /inactive?notify=false).
+ * Reference clients expect HTTP 204; no protobuf body. */
+int spotify_sp_put_state_inactive(const char *client_token, const char *access_token,
+                                  const char *device_id, const char *connection_id);
 /* Saves a song to Liked Songs, or removes it (remove = 1). HTTP status. */
 int spotify_sp_like(const char *client_token, const char *access_token, const char *username,
                     const char *track_id, int remove);
