@@ -172,3 +172,82 @@ retry loops until a specific protocol difference is isolated.
 **Startup UI backlog remains active:** replace black debug screen and
 small white text with PSPotify splash; see BG-22 deep audit, section 5.
 
+## Subsequent hardware log: repeated zero-position transfer and inactive HTTP 422
+
+Following installation backed up at `20261203_235907`, the user tested the
+32-hex session + full-player-state capability version. Observed desktop
+still on "Connecting"; PSP starts transferred song at **0 ms** instead of
+current PC progress.
+
+Exact excerpts of the provided filter:
+- `66.379` transfer resolved current song from GID, **position=0 ms**
+- `69.700` `UI: play request 499`; PSP starts queue index 499 at 0.
+- `73.946` cluster reply `owner=2 session_match=0 need_full=1`;
+  local state claims `active=1`. PC still owns playback.
+- `80.270` duplicate transfer position=0; appropriately ignored.
+- `92.132` other device cluster; PSP stops, then `92.460` **HTTP 422**
+  while publishing inactive. A second such cycle occurs at `107.934`
+  and HTTP 422 at `108.269`.
+- `92.833`, `109.824`: additional incoming transfers also show 0 ms.
+- All logged `PLAYER:` records report **0 buffering waits**.
+
+**Interpretation:** Source position is already zero as *currently decoded*
+from the transfer protobuf; previous correct-position transfers prove
+the audio seek path can work, but this capture does **not** establish
+whether Spotify sent field 2 as zero/omitted or our current-transfer
+parser is missing a different field. The inactive PUT request is
+refused with 422; neither Spotify's actual rejection reason nor the
+owner transition is proven by the status code alone.
+
+### Applied source follow-up — awaiting local cross-compile / PSP test
+
+Commits:
+- `d03b653` add typed `spotify_sp_put_state_inactive` API declaration.
+- `e822978` implement explicit
+  `PUT /connect-state/v1/devices/{device_id}/inactive?notify=false`,
+  no protobuf body; reference clients expect **HTTP 204**.
+- `e048e24` route `BECAME_INACTIVE` through explicit endpoint;
+  report HTTP result; only treat HTTP 204 as successful. The Dealer loop
+  now marks state sequence published only after HTTP success and throttles
+  error retries to avoid falsely losing an unacknowledged state change.
+- `e048e24` also instruments transfer protobuf Playback field presence:
+  timestamp (1), position (2), associated track (6), associated
+  position (7); no track IDs/tokens in diagnostics. When normal position
+  is zero/missing and associated position is positive, only use it
+  if the associated track ID matches the transferred current song.
+  Otherwise retain zero; do not invent a seek.
+
+**Boundaries:** The new source has not been cross-compiled or tested on
+PSP. The fix is supported by third-party Connect clients, not a guarantee
+Spotify will now select PSP. It should address the invalid inactive
+state path but does **not** solve the already-different `owner=2`
+by itself. The `queue[499]` ordering bug is a separate follow-up.
+Legacy device ID / saved credentials / GAME and USER background PRX are
+untouched.
+
+Next local build and diagnostic pass:
+```powershell
+cd D:\Projects\PSPotify-ME
+git pull --ff-only origin feature/bg22-bidirectional-connect
+if ($LASTEXITCODE -ne 0) { throw "Git update failed" }
+.\tools\build_bg20_eboot.ps1
+if ($LASTEXITCODE -ne 0) { throw "EBOOT build failed" }
+```
+
+If compilation succeeds, use the backup-enabled
+`tools/install_bg20_eboot.ps1` when convenient. Observe *one*
+PC->PSP transfer. Capture `CONNECT: transfer fields`,
+`CONNECT: using associated position`, `CONNECT: inactive endpoint`,
+`CONNECT: cluster reply`, `CONNECT: state OK`, and
+`PLAYER: seek`. Do not confuse release-triggered PLAYER_STOPPED
+with the natural end of the song.
+
+Reference implementation for inactive:
+- https://github.com/librespot-org/librespot/blob/dev/core/src/spclient.rs
+- https://github.com/devgianlu/go-librespot/blob/master/spclient/spclient.go
+- Transfer playback fields:
+  https://protodoc.io/kokarare1212/librespot-python/spotify.player.proto.transfer
+
+**Still on backlog:** Replace startup black background / white small
+technical lines with PSPotify graphical splash (BG-22 deep audit §5).
+
