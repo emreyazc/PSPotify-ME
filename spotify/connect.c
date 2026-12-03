@@ -42,6 +42,8 @@ static volatile unsigned int status_seq;
 static unsigned int status_sent_seq;
 static int64_t sent_at_ms, started_playing_at;
 static int last_server_owner = -1; /* -1 unknown, 0 other/none, 1 PSP */
+static char connect_session_id[23]; /* one session per receiver start, across WS reconnects */
+static unsigned int put_message_id; /* monotonic per registered receiver */
 static char last_command_device[64];
 static unsigned int last_command_id;
 
@@ -379,6 +381,10 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
         pbw_msg(&player, 16, &options);
         pbw_uint(&player, 25, s->position_ms);
     }
+    /* The Connect cluster tracks the session even before the first song.
+     * An empty session_id leaves the PC waiting for ownership handoff. */
+    pbw_str(&player, 23, connect_session_id);
+    pbw_bool(&player, 15, 1);                 /* is_system_initiated */
 
     pbw device = { device_buf, 0, sizeof device_buf, 0 };
     pbw_msg(&device, 1, &info);
@@ -389,6 +395,7 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
     pbw_uint(&req, 3, 2);                       /* member_type: CONNECT_STATE */
     pbw_bool(&req, 4, s->active);               /* is_active */
     pbw_uint(&req, 5, (uint64_t)reason);
+    pbw_uint(&req, 6, put_message_id);        /* unique PutStateRequest message id */
     pbw_str(&req, 7, last_command_device);
     pbw_uint(&req, 8, last_command_id);
     if (s->active && started_playing_at) {
@@ -405,6 +412,7 @@ static int put_state(int reason)
 {
     static uint8_t body[4096], cluster[65536];
     connect_status s = status_now;
+    if (++put_message_id == 0) ++put_message_id;
     if (s.active && !status_sent.active) started_playing_at = now_ms();
     size_t len = build_state(body, sizeof body, reason, &s);
     if (!len) return -1;
@@ -415,19 +423,38 @@ static int put_state(int reason)
                                   sizeof cluster, &reply_len);
     if (st == 200) {
         sync_clock(cluster, reply_len, sent);
-        /* HTTP 200 only confirms a state write, not device ownership.
-         * The returned cluster tells us whether Spotify chose the PSP. */
+        /* HTTP 200 confirms a write, not cluster ownership. Classify IDs
+         * without writing account IDs, device IDs or raw protobuf to disk. */
         const uint8_t *active_id = NULL;
         size_t active_len = 0;
-        int owner = -1;
+        int owner = -1; /* missing field, not necessarily an empty active ID */
         if (pb_find_bytes(cluster, reply_len, 2, &active_id, &active_len) == 0)
-            owner = (active_len == strlen(SPOTIFY_DEVICE_ID) &&
-                     !memcmp(active_id, SPOTIFY_DEVICE_ID, active_len)) ? 1 : 0;
+            owner = active_len == 0 ? 0 :
+                    (active_len == strlen(SPOTIFY_DEVICE_ID) &&
+                     !memcmp(active_id, SPOTIFY_DEVICE_ID, active_len)) ? 1 : 2;
         if (owner != last_server_owner) {
             log_printf("CONNECT: server active target %s after state HTTP 200\n",
-                       owner == 1 ? "PSP" : owner == 0 ? "another/none" : "unknown");
+                       owner == 1 ? "PSP" : owner == 2 ? "other" :
+                       owner == 0 ? "empty" : "field-missing");
             last_server_owner = owner;
         }
+        const uint8_t *player_msg = NULL, *sid = NULL;
+        size_t player_len = 0, sid_len = 0;
+        int remote_session = -1; /* -1 not supplied, 0 different, 1 same */
+        if (pb_find_bytes(cluster, reply_len, 3, &player_msg, &player_len) == 0 &&
+            pb_find_bytes(player_msg, player_len, 23, &sid, &sid_len) == 0)
+            remote_session = (sid_len == strlen(connect_session_id) &&
+                              !memcmp(sid, connect_session_id, sid_len)) ? 1 : 0;
+        int need_full = -1;
+        pb_reader cr;
+        pb_field cf;
+        pb_init(&cr, cluster, reply_len);
+        while (pb_next(&cr, &cf) == 1)
+            if (cf.field == 8 && cf.wire == 0)
+                need_full = cf.varint != 0;
+        log_printf("CONNECT: cluster reply=%uB owner=%d session_match=%d need_full=%d put_id=%u ack_id=%u sender=%d\n",
+                   (unsigned int)reply_len, owner, remote_session, need_full,
+                   put_message_id, last_command_id, last_command_device[0] != 0);
         status_sent = s;
         sent_at_ms = now_ms();
         /* No credentials or song IDs: diagnose whether the Connect cluster
@@ -694,7 +721,8 @@ static int handle_command(const char *json)
     if (json_str(json, "endpoint", endpoint, sizeof endpoint) < 0) return 0;
     json_str(json, "sent_by_device_id", last_command_device, sizeof last_command_device);
     last_command_id = (unsigned int)json_num(json, "message_id", 0);
-    log_printf("CONNECT: command %s\n", endpoint);
+    log_printf("CONNECT: command %s id=%u sender_present=%d\n",
+               endpoint, last_command_id, last_command_device[0] != 0);
 
     connect_command c;
     memset(&c, 0, sizeof c);
@@ -961,7 +989,10 @@ static void run_dealer(void)
     size_t msg_len = 0, skip = 0;
     while (!quit) {
         int r = tls_read_wait(ws, rx + rx_len, sizeof rx - rx_len, 200);
-        if (r < 0) break;
+        if (r < 0) {
+            log_printf("CONNECT: websocket TLS read failed (%d)\n", r);
+            break;
+        }
         rx_len += (size_t)r;
         /* Frames that do not fit are skipped (huge cluster pushes). */
         if (skip) {
@@ -1007,6 +1038,9 @@ static void run_dealer(void)
                     msg_len = 0;
                 }
             } else if (op == 8) {
+                unsigned int code = plen >= 2
+                    ? ((unsigned int)payload[0] << 8) | payload[1] : 0;
+                log_printf("CONNECT: websocket closed by server code=%u\n", code);
                 goto done;      /* close: the thread reconnects */
             } else if (op == 9) {
                 ws_send(10, payload, (size_t)plen);
@@ -1017,7 +1051,10 @@ static void run_dealer(void)
         }
         SceInt64 now = sceKernelGetSystemTimeWide();
         if (now - last_ping > PING_US) {
-            if (ws_send(9, NULL, 0) < 0) break;
+            if (ws_send(9, NULL, 0) < 0) {
+                log_printf("CONNECT: websocket ping failed\n");
+                break;
+            }
             last_ping = now;
         }
         /* Publish what the UI plays, at most twice a second. */
@@ -1066,6 +1103,19 @@ void connect_start(spotify_ctx *ctx, const char *name)
     if (thread >= 0) return;
     session = ctx;
     copy_text(device_name, sizeof device_name, name, strlen(name));
+    /* Spotify's PlayerState requires a stable session identifier; do not
+     * regenerate it on every websocket reconnect or state publication.
+     * This is a correlation ID, not an authentication secret. */
+    static const char chars[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (int i = 0; i < 22; ++i)
+        connect_session_id[i] = chars[next_random() % 62u];
+    connect_session_id[22] = '\0';
+    put_message_id = 0;
+    last_command_id = 0;
+    last_command_device[0] = '\0';
+    status_sent_seq = 0;
+    memset(&status_sent, 0, sizeof status_sent);
     quit = 0;
     thread = sceKernelCreateThread("connect", connect_thread, 0x30, 0x10000, 0, NULL);
     if (thread >= 0 && sceKernelStartThread(thread, 0, NULL) < 0) {
