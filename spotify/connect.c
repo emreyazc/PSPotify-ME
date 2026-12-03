@@ -41,7 +41,7 @@ static connect_status status_now, status_sent;
 static volatile unsigned int status_seq;
 static unsigned int status_sent_seq;
 static int64_t sent_at_ms, started_playing_at;
-static int last_server_owner = -1; /* -1 unknown, 0 other/none, 1 PSP */
+static int last_server_owner = -1; /* -1 missing, 0 empty, 1 PSP, 2 other */
 static char connect_session_id[23]; /* one session per receiver start, across WS reconnects */
 static unsigned int put_message_id; /* monotonic per registered receiver */
 static char last_command_device[64];
