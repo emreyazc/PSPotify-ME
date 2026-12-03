@@ -1023,7 +1023,14 @@ static void run_dealer(void)
         /* Publish what the UI plays, at most twice a second. */
         if (online && status_seq != status_sent_seq && now_ms() - sent_at_ms > 500) {
             status_sent_seq = status_seq;
-            if (status_changed()) put_state(4);     /* PLAYER_STATE_CHANGED */
+            if (status_changed()) {
+                /* Notify Connect explicitly when playback moved off the PSP.
+                 * PLAYER_STATE_CHANGED with is_active=true after a release
+                 * was the old contradictory behavior. */
+                int reason = status_sent.active && !status_now.active
+                           ? 7 /* BECAME_INACTIVE */ : 4 /* PLAYER_STATE_CHANGED */;
+                put_state(reason);
+            }
         }
     }
 done:
