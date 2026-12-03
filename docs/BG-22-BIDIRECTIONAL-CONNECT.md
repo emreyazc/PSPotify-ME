@@ -164,3 +164,17 @@ requested **black-screen / white technical startup text replacement** backlog:
 This section supersedes the earlier "NOT yet cross-compiled or hardware tested"
 status statements above for the duplicate-transfer / ownership patch only.
 **Do not modify GAME / USER background PRX while solving this EBOOT issue.**
+
+## BG-23 — Session IDs and ownership diagnostics (awaiting device test)
+
+After the 03 December 2026 audit, the EBOOT-only Connect receiver was updated
+on this branch to emit a stable `PlayerState.session_id`, a monotonic
+`PutStateRequest.message_id`, and privacy-safe diagnostics for server
+`active_device_id`, session agreement, `need_full_player_state`, and Dealer
+WebSocket disconnect causes. The first BG-23 patch has **not** been PSPDEV
+cross-compiled or tested on hardware yet; it must not be described as a proven
+fix for the desktop remaining on "Connecting" or both PC/PSP playing.
+
+See [BG-23 handoff validation notes](BG-23-CONNECT-SESSION-HANDOFF.md).
+The **black debug screen / white technical startup text replacement** remains
+recorded in [the deep audit](BG-22-CONNECT-DEEP-AUDIT-2026-12-03.md#5-aÇiliŞ-ekrani--ui-backlog--unutulmayacak).
