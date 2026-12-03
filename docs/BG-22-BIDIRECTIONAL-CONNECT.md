@@ -103,3 +103,45 @@ repeatedly trigger playback transfers during a crash, or share credentials.
 Official references:
 - https://developer.spotify.com/documentation/web-api/reference/get-a-users-available-devices
 - https://developer.spotify.com/documentation/web-api/reference/transfer-a-users-playback
+
+## BG-22 repeat-transfer / ownership bug (3 December 2026)
+
+Hardware log (debug enabled, 18,931 bytes, last modified 07:09 local)
+confirmed the incoming transfer sequence:
+
+| Time (seconds after start) | Evidence |
+|---:|---|
+| 24.783 | NEW_DEVICE HTTP 200; PSP online |
+| 35.864 | Transfer requested, GID resolved, position 118 ms |
+| 38.197 | PSP starts correct song |
+| 41.162 | PSP reports is_active=1, playing=1; HTTP 200 |
+| 49.271 | Another transfer for **same song** and **118 ms** |
+| 53.675 | PSP unnecessarily restarts same song |
+| 63.541 | Cluster says **another device took over** |
+| 64.869 | PSP incorrectly reports **active=1, playing=0** |
+| 84.089 | Another transfer to PSP at ~87 s |
+| 97.346 | Yet another transfer to same track at ~83 s |
+| 106.217 | Another device takes over again |
+
+**Confirmed from PSP code:** the second and fourth transfers rebuild the queue
+with a new negative `connect_key` and restart the existing stream. The
+`CONNECT_RELEASE` handler pauses but leaves the loaded queue and `is_active`
+set, incorrectly reporting that PSP still owns playback. The PLAYER logs show
+0 network buffering waits; this failure is not evidence of CDN starvation.
+
+**Follow-up source patch (NOT yet cross-compiled or hardware tested):**
+- Mark `CONNECT_PLAY` operations with `is_transfer` in `connect_command`.
+- Ignore same-track, same-context retransfers when already playing (both in
+  dealer thread before loading context and in UI before rebuilding the queue).
+  Emit state acknowledgement without restarting the decoder.
+- Stop local playback and immediately report `is_active=false` when the
+  server selects a different device; send `BECAME_INACTIVE` (reason 7).
+- Inspect the active device ID in the Connect-state HTTP 200 **response**
+  and log only `PSP` versus `another/none`, without leaking IDs or tokens.
+  An HTTP 200 response alone does not confirm cluster ownership.
+
+This should eliminate avoidable repeats and inconsistent relinquishment, but
+Spotify desktop remaining stuck on "Connecting" may involve additional
+session/cluster protocol differences. Do not claim full Connect compliance
+until the next real-device test. Keep `debug = on` until diagnosed, then
+turn it off to avoid sustained memory-stick writes.
