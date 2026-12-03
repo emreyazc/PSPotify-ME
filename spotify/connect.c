@@ -54,6 +54,14 @@ static unsigned int put_message_id; /* monotonic per registered receiver */
 static char last_command_device[64];
 static unsigned int last_command_id;
 
+/* Most recent authoritative cluster player snapshot; Dealer thread only. */
+static struct {
+    char owner[96], track_uri[64], uid[96];
+    int64_t timestamp_ms, position_ms, duration_ms;
+    int playing, paused, buffering, has_position;
+    SceInt64 received_us;
+} source_state;
+
 /* ------------------------------------------------------------ helpers */
 
 /* Server time minus the PSP clock, from connect-state replies. The apps
@@ -329,6 +337,102 @@ static void pbw_msg(pbw *w, unsigned int field, const pbw *inner)
 
 /* ------------------------------------------------------------ state */
 
+/* Cluster.device is a map<string, DeviceInfo> (field 4). Verify that
+ * our registered device key and DeviceInfo.device_id agree, without
+ * logging any real identifiers. Also cache the active player's position. */
+static void observe_cluster(const uint8_t *data, size_t len, int diagnose)
+{
+    memset(&source_state, 0, sizeof source_state);
+    const uint8_t *owner = NULL, *player = NULL, *track = NULL, *v = NULL;
+    size_t owner_len = 0, player_len = 0, track_len = 0, n = 0;
+    if (pb_find_bytes(data, len, 2, &owner, &owner_len) == 0 &&
+        owner_len > 0 && owner_len < sizeof source_state.owner)
+        copy_text(source_state.owner, sizeof source_state.owner,
+                  (const char *)owner, owner_len);
+    if (pb_find_bytes(data, len, 3, &player, &player_len) == 0) {
+        pb_reader r;
+        pb_field f;
+        pb_init(&r, player, player_len);
+        while (pb_next(&r, &f) == 1) {
+            if (f.wire != 0) continue;
+            if (f.field == 1) source_state.timestamp_ms = (int64_t)f.varint;
+            if (f.field == 10) {
+                source_state.position_ms = (int64_t)f.varint;
+                source_state.has_position = 1;
+            }
+            if (f.field == 11) source_state.duration_ms = (int64_t)f.varint;
+            if (f.field == 12) source_state.playing = f.varint != 0;
+            if (f.field == 13) source_state.paused = f.varint != 0;
+            if (f.field == 14) source_state.buffering = f.varint != 0;
+        }
+        if (pb_find_bytes(player, player_len, 7, &track, &track_len) == 0) {
+            if (pb_find_bytes(track, track_len, 1, &v, &n) == 0 &&
+                n < sizeof source_state.track_uri)
+                copy_text(source_state.track_uri, sizeof source_state.track_uri,
+                          (const char *)v, n);
+            if (pb_find_bytes(track, track_len, 2, &v, &n) == 0 && n < sizeof source_state.uid)
+                copy_text(source_state.uid, sizeof source_state.uid, (const char *)v, n);
+        }
+    }
+    source_state.received_us = sceKernelGetSystemTimeWide();
+    if (diagnose) {
+        int key_self = 0, info_self = 0, name_match = 0, entries = 0;
+        pb_reader r;
+        pb_field f;
+        pb_init(&r, data, len);
+        while (pb_next(&r, &f) == 1) {
+            if (f.field != 4 || f.wire != 2) continue;
+            ++entries;
+            const uint8_t *key, *info, *id, *name;
+            size_t key_len, info_len, id_len, name_len;
+            if (pb_find_bytes(f.data, f.len, 1, &key, &key_len) == 0 &&
+                key_len == strlen(SPOTIFY_DEVICE_ID) && !memcmp(key, SPOTIFY_DEVICE_ID, key_len))
+                key_self = 1;
+            if (pb_find_bytes(f.data, f.len, 2, &info, &info_len) < 0) continue;
+            if (pb_find_bytes(info, info_len, 10, &id, &id_len) == 0 &&
+                id_len == strlen(SPOTIFY_DEVICE_ID) && !memcmp(id, SPOTIFY_DEVICE_ID, id_len))
+                info_self = 1;
+            if (pb_find_bytes(info, info_len, 3, &name, &name_len) == 0 &&
+                name_len == strlen(device_name) && !memcmp(name, device_name, name_len))
+                name_match = 1;
+        }
+        log_printf("CONNECT: registry entries=%d self_key=%d self_info=%d name_match=%d active_id_len=%u\n",
+                   entries, key_self, info_self, name_match, (unsigned int)owner_len);
+    }
+}
+
+/* A zero transfer position may be a timestamp anchor. Use the active
+ * source player's position only when the command sender and exact song
+ * agree with a recent cluster snapshot. Never infer from another device.
+ * PlayerState is proto3, so its zero position can be absent on the wire. */
+static int source_position(const char *uri, const char *uid, int paused, int *out)
+{
+    const int same_sender = last_command_device[0] && source_state.owner[0] &&
+                            !strcmp(last_command_device, source_state.owner);
+    const int same_song = !strcmp(uri, source_state.track_uri) &&
+                         (!uid[0] || !source_state.uid[0] || !strcmp(uid, source_state.uid));
+    const int64_t observed_age = (sceKernelGetSystemTimeWide() - source_state.received_us) / 1000;
+    const int64_t elapsed = now_ms() - source_state.timestamp_ms;
+    int usable = same_sender && same_song && source_state.received_us > 0 &&
+                 observed_age >= 0 && observed_age <= 120000 &&
+                 source_state.timestamp_ms > 0 && source_state.duration_ms > 0 &&
+                 source_state.duration_ms <= 2147483647ll &&
+                 source_state.position_ms >= 0 &&
+                 source_state.position_ms < source_state.duration_ms &&
+                 elapsed >= 0 && elapsed <= source_state.duration_ms &&
+                 source_state.playing && !source_state.buffering &&
+                 paused == source_state.paused;
+    int64_t pos = source_state.position_ms;
+    if (usable && !paused) pos += elapsed;
+    if (pos < 0 || pos >= source_state.duration_ms) usable = 0;
+    log_printf("CONNECT: source match sender=%d song=%d observed_age=%lld ms position_present=%d anchor_age=%lld ms usable=%d\n",
+               same_sender, same_song, (long long)observed_age,
+               source_state.has_position, (long long)elapsed, usable);
+    if (usable) *out = (int)pos;
+    return usable;
+}
+
+
 /* ProvidedTrack in PlayerState (URI, UID when known, provider). */
 static void write_provided(pbw *player, unsigned int field, const char *id,
                            const char *uid, int queued)
@@ -468,6 +572,7 @@ static int put_state_snapshot(int reason, const connect_status *snapshot)
                                   sizeof cluster, &reply_len);
     if (st == 200) {
         sync_clock(cluster, reply_len, sent);
+        observe_cluster(cluster, reply_len, 1);
         /* HTTP 200 confirms a write, not cluster ownership. Classify IDs
          * without writing account IDs, device IDs or raw protobuf to disk. */
         const uint8_t *active_id = NULL;
@@ -780,7 +885,7 @@ static int read_transfer_queue(const uint8_t *data, size_t len, const char *id,
     return n;
 }
 
-static void start_transfer_window(const char *context_uri, const char *track_uri,
+static int start_transfer_window(const char *context_uri, const char *track_uri,
                                   const char *uid, const uint8_t *context_data,
                                   size_t context_len, const uint8_t *queue_data,
                                   size_t queue_len, int position_ms, int paused,
@@ -788,7 +893,7 @@ static void start_transfer_window(const char *context_uri, const char *track_uri
 {
     const char *id = track_uri + 14;
     while (play_tracks_busy && !quit) sceKernelDelayThread(10000);
-    if (quit) return;
+    if (quit) return 0;
     SceInt64 started = sceKernelGetSystemTimeWide();
     int queued_now, queued_known;
     int queued_count = read_transfer_queue(queue_data, queue_len, id,
@@ -882,13 +987,52 @@ static void start_transfer_window(const char *context_uri, const char *track_uri
         spotify_sp_track_details(session->client_token, session->access_token,
                                  play_tracks + i, batch);
     }
-    if (quit) return;
+    if (quit) return 0;
     int64_t delay = (sceKernelGetSystemTimeWide() - started) / 1000;
     if (extrapolate && !paused && position_ms > 0 && delay > 0 && delay <= 15000 &&
         position_ms <= 2147483647 - delay) {
         int64_t target = (int64_t)position_ms + delay;
         if (!play_tracks[idx].duration_ms || target < play_tracks[idx].duration_ms)
             position_ms = (int)target;
+    }
+    /* Like the reference Connect clients, publish the prepared transfer
+     * state before returning a successful Dealer reply. The UI must not
+     * start an unvalidated command after a rejected state write. */
+    connect_status ready;
+    memset(&ready, 0, sizeof ready);
+    ready.active = 1;
+    ready.playing = !paused;
+    ready.buffering = 1;
+    ready.queued_current = queued_known;
+    ready.position_ms = (unsigned int)position_ms;
+    ready.duration_ms = play_tracks[idx].duration_ms;
+    ready.volume = status_now.volume;
+    ready.shuffle = shuffle >= 0 ? shuffle : status_now.shuffle;
+    ready.repeat = repeat >= 0 ? repeat : status_now.repeat;
+    ready.queue_revision = put_message_id + 1u;
+    if (!queued_known && play_tracks[idx].source_index >= 0) {
+        ready.has_context_index = 1;
+        ready.context_index = play_tracks[idx].source_index;
+    }
+    copy_text(ready.track_id, sizeof ready.track_id, id, strlen(id));
+    copy_text(ready.track_uid, sizeof ready.track_uid, uid, strlen(uid));
+    copy_text(ready.context_uri, sizeof ready.context_uri, context_uri, strlen(context_uri));
+    int first = idx > CONNECT_NEIGHBORS ? idx - CONNECT_NEIGHBORS : 0;
+    for (int i = first; i < idx; ++i) {
+        connect_neighbor *t = &ready.prev[ready.prev_count++];
+        copy_text(t->id, sizeof t->id, play_tracks[i].id, strlen(play_tracks[i].id));
+    }
+    for (int i = idx + 1; i < n && ready.next_count < CONNECT_NEIGHBORS; ++i) {
+        connect_neighbor *t = &ready.next[ready.next_count++];
+        copy_text(t->id, sizeof t->id, play_tracks[i].id, strlen(play_tracks[i].id));
+        t->queued = i >= insert && i < insert + queued_count;
+    }
+    int state_http = online ? put_state_snapshot(4, &ready) : -1;
+    log_printf("CONNECT: prepared transfer state HTTP %d before reply\n", state_http);
+    if (state_http != 200) {
+        pending_track[0] = '\0';
+        status_sent_seq = status_seq - 1u;
+        return 0;
     }
     connect_command cmd;
     memset(&cmd, 0, sizeof cmd);
@@ -906,16 +1050,17 @@ static void start_transfer_window(const char *context_uri, const char *track_uri
     cmd.explicit_count = queued_count + queued_known;
     copy_text(cmd.current_uid, sizeof cmd.current_uid, uid, strlen(uid));
     copy_text(cmd.context_uri, sizeof cmd.context_uri, context_uri, strlen(context_uri));
-    if (pending_track[0])
-        pending_until_us = sceKernelGetSystemTimeWide() + 5000000ll;
+    copy_text(pending_track, sizeof pending_track, id, strlen(id));
+    pending_until_us = sceKernelGetSystemTimeWide() + 5000000ll;
     play_tracks_busy = 1;
     post(&cmd);
     log_printf("CONNECT: transfer window source=%s count=%d current=%d source_index=%d explicit=%d shuffle=%d position=%d ms\n",
                source, n, idx, play_tracks[idx].source_index, queued_count, shuffle, position_ms);
+    return 1;
 }
 
 /* TransferState (transfer_state.proto): options 1, playback 2, session 3, queue 4. */
-static void handle_transfer(const uint8_t *data, size_t len)
+static int handle_transfer(const uint8_t *data, size_t len)
 {
     char context_uri[96] = "", track_uri[64] = "";
     char current_uid[96] = "", session_uid[96] = "";
@@ -999,7 +1144,7 @@ static void handle_transfer(const uint8_t *data, size_t len)
     }
     if (!valid_track_uri(track_uri)) {
         log_printf("CONNECT: transfer contains no valid current track (URI/GID)\n");
-        return;
+        return 0;
     }
     int same_associated_track =
         (valid_track_uri(associated_uri) && !strcmp(track_uri, associated_uri)) ||
@@ -1020,6 +1165,14 @@ static void handle_transfer(const uint8_t *data, size_t len)
     log_printf("CONNECT: transfer raw position=%d ms sender_age=%lld ms extrapolate=%d uid=%d\n",
                (int)position, (long long)elapsed, extrapolate, current_uid[0] != 0);
     if (extrapolate) position += elapsed;
+    else if (position == 0 || elapsed >= 15000) {
+        int recovered = 0;
+        if (source_position(track_uri, current_uid, paused, &recovered)) {
+            position = recovered;
+            extrapolate = !paused;
+            log_printf("CONNECT: transfer using matched active-source position=%d ms\n", recovered);
+        }
+    }
     if (position < 0) position = 0;
     if (position > 2147483647ll) position = 2147483647ll;
     log_printf("CONNECT: transfer current song resolved; position=%d ms; %s\n",
@@ -1033,16 +1186,15 @@ static void handle_transfer(const uint8_t *data, size_t len)
         !strcmp(status_now.track_id, track_uri + 14) &&
         !strcmp(status_now.context_uri, context_uri)) {
         log_printf("CONNECT: duplicate transfer ignored; keeping current playback\n");
-        if (online) put_state(4);
-        return;
+        return online && put_state(4) == 200;
     }
     /* Session UID is a context anchor, not the UID of a queued song.
      * Prefer the UID attached to Playback.current_track. */
     if (!current_uid[0] && session_uid[0] && !queue_len)
         copy_text(current_uid, sizeof current_uid, session_uid, strlen(session_uid));
-    start_transfer_window(context_uri, track_uri, current_uid,
-                          context_data, context_len, queue_data, queue_len,
-                          (int)position, paused, shuffle, repeat, extrapolate);
+    return start_transfer_window(context_uri, track_uri, current_uid,
+                                 context_data, context_len, queue_data, queue_len,
+                                 (int)position, paused, shuffle, repeat, extrapolate);
 }
 
 static void handle_play(const char *json)
@@ -1067,6 +1219,7 @@ static int handle_command(const char *json)
 {
     char endpoint[48];
     if (json_str(json, "endpoint", endpoint, sizeof endpoint) < 0) return 0;
+    last_command_device[0] = '\0';
     json_str(json, "sent_by_device_id", last_command_device, sizeof last_command_device);
     last_command_id = (unsigned int)json_num(json, "message_id", 0);
     log_printf("CONNECT: command %s id=%u sender_present=%d\n",
@@ -1082,9 +1235,9 @@ static int handle_command(const char *json)
         uint8_t *raw = malloc(len * 3 / 4 + 4);
         if (!raw) return 0;
         size_t n = base64_decode(data, len, raw, len * 3 / 4 + 4);
-        handle_transfer(raw, n);
+        int accepted = n > 0 && handle_transfer(raw, n);
         free(raw);
-        return 1;
+        return accepted;
     }
     if (!strcmp(endpoint, "play")) {
         handle_play(json);
@@ -1175,6 +1328,7 @@ static void handle_cluster(const uint8_t *data, size_t len)
     const uint8_t *cluster, *active;
     size_t cluster_len, active_len;
     if (pb_find_bytes(data, len, 1, &cluster, &cluster_len) < 0) return;
+    observe_cluster(cluster, cluster_len, 0);
     if (pb_find_bytes(cluster, cluster_len, 2, &active, &active_len) < 0 || active_len == 0)
         return;
     const int us = active_len == strlen(SPOTIFY_DEVICE_ID) &&
@@ -1199,8 +1353,8 @@ static void handle_message(char *json)
     char type[16];
     if (json_str(json, "type", type, sizeof type) < 0) return;
     if (!strcmp(type, "request")) {
-        char key[256], ident[96] = "";
-        json_str(json, "key", key, sizeof key);
+        char key[256] = "", ident[96] = "";
+        if (json_str(json, "key", key, sizeof key) < 0 || !key[0]) return;
         json_str(json, "message_ident", ident, sizeof ident);
         size_t len = 0;
         const char *b64 = json_str_span(json, "compressed", &len);
@@ -1213,8 +1367,9 @@ static void handle_message(char *json)
              * "payload":{"message_id":..,"command":{"endpoint":..}}. */
             command = strstr(json, "\"payload\"");
         }
-        /* Acknowledge at once: the dealer drops the connection when a reply
-         * takes seconds, and loading a context for "play" does. */
+        /* Ordinary commands retain the low-latency acknowledgement.
+         * Transfer is different: validate and publish before replying,
+         * matching the reference client's transaction ordering. */
         char endpoint[48] = "";
         if (command) json_str(command, "endpoint", endpoint, sizeof endpoint);
         static const char *const known[] = {
@@ -1225,12 +1380,14 @@ static void handle_message(char *json)
         int ok = 0;
         for (size_t i = 0; i < sizeof known / sizeof known[0]; ++i)
             ok |= !strcmp(endpoint, known[i]);
+        int transfer = ok && !strcmp(endpoint, "transfer");
+        if (transfer) ok = handle_command(command);
         reply(key, ok);
-        log_printf("CONNECT: request %s %s, reply %s\n", ident, endpoint[0] ? endpoint : "?",
-                   ok ? "ok" : "failed");
-        if (ok) handle_command(command);
-        else if (command) log_printf("CONNECT: unhandled request: %.160s\n", command);
-        else log_printf("CONNECT: request without payload: %.200s\n", json);
+        log_printf("CONNECT: request %s %s, reply %s%s\n", ident,
+                   endpoint[0] ? endpoint : "?", ok ? "ok" : "failed",
+                   transfer ? " after state" : "");
+        if (ok && !transfer) handle_command(command);
+        else if (!ok && !transfer) log_printf("CONNECT: request rejected or unsupported\n");
         free(payload);
         return;
     }
@@ -1298,6 +1455,7 @@ static void run_dealer(void)
     static char msg[MSG_CAP + 1];
     online = 0;
     last_server_owner = -1;
+    memset(&source_state, 0, sizeof source_state);
     connection_id[0] = '\0';
     ws_sock = http_connect(DEALER_HOST, 443);
     if (ws_sock < 0) return;
