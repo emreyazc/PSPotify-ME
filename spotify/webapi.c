@@ -1308,6 +1308,32 @@ int spotify_sp_put_state(const char *client_token, const char *access_token,
     return status;
 }
 
+/* Stop advertising PSP as the cluster's active device. A normal PutState
+ * with reason BECAME_INACTIVE may return HTTP 422. Real Connect clients use
+ * this distinct endpoint with an empty body and expect HTTP 204. */
+int spotify_sp_put_state_inactive(const char *client_token, const char *access_token,
+                                  const char *device_id, const char *connection_id)
+{
+    static char url[192];
+    static char put_headers[2560];
+    lock();
+    int status = -1;
+    if (sp_headers(client_token, access_token, "application/x-protobuf") == 0) {
+        int n = snprintf(put_headers, sizeof put_headers, "%sX-Spotify-Connection-Id: %s\r\n",
+                         headers, connection_id);
+        int u = snprintf(url, sizeof url,
+                         SPCLIENT "/connect-state/v1/devices/%s/inactive?notify=false",
+                         device_id);
+        if (n > 0 && (size_t)n < sizeof put_headers &&
+            u > 0 && (size_t)u < sizeof url) {
+            size_t len = 0;
+            status = request_all("PUT", url, put_headers, NULL, 0, &len);
+        }
+    }
+    unlock();
+    return status;
+}
+
 /* collection2v2 WriteRequest { username 1, set 2, items 3 { uri 1,
  * added_at 2, is_removed 3 } } to the "collection" set (Liked Songs). */
 int spotify_sp_like(const char *client_token, const char *access_token, const char *username,
