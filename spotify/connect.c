@@ -41,6 +41,7 @@ static connect_status status_now, status_sent;
 static volatile unsigned int status_seq;
 static unsigned int status_sent_seq;
 static int64_t sent_at_ms, started_playing_at;
+static int last_server_owner = -1; /* -1 unknown, 0 other/none, 1 PSP */
 static char last_command_device[64];
 static unsigned int last_command_id;
 
@@ -414,6 +415,19 @@ static int put_state(int reason)
                                   sizeof cluster, &reply_len);
     if (st == 200) {
         sync_clock(cluster, reply_len, sent);
+        /* HTTP 200 only confirms a state write, not device ownership.
+         * The returned cluster tells us whether Spotify chose the PSP. */
+        const uint8_t *active_id = NULL;
+        size_t active_len = 0;
+        int owner = -1;
+        if (pb_find_bytes(cluster, reply_len, 2, &active_id, &active_len) == 0)
+            owner = (active_len == strlen(SPOTIFY_DEVICE_ID) &&
+                     !memcmp(active_id, SPOTIFY_DEVICE_ID, active_len)) ? 1 : 0;
+        if (owner != last_server_owner) {
+            log_printf("CONNECT: server active target %s after state HTTP 200\n",
+                       owner == 1 ? "PSP" : owner == 0 ? "another/none" : "unknown");
+            last_server_owner = owner;
+        }
         status_sent = s;
         sent_at_ms = now_ms();
         /* No credentials or song IDs: diagnose whether the Connect cluster
@@ -521,7 +535,8 @@ static int index_of(const char *track_uri, int count)
 }
 
 static void start_context(const char *context_uri, const char *track_uri, int fallback_index,
-                          int position_ms, int paused, int shuffle, int repeat)
+                          int position_ms, int paused, int shuffle, int repeat,
+                          int is_transfer)
 {
     int n = load_context(context_uri);
     if (n < 0) n = 0;
@@ -553,6 +568,7 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
     connect_command c;
     memset(&c, 0, sizeof c);
     c.type = CONNECT_PLAY;
+    c.is_transfer = is_transfer;
     c.tracks = play_tracks;
     c.count = n;
     c.index = idx;
@@ -639,8 +655,19 @@ static void handle_transfer(const uint8_t *data, size_t len)
                (int)position, paused ? "paused" : "playing");
     if (!context_uri[0] || !strcmp(context_uri, "-"))
         copy_text(context_uri, sizeof context_uri, track_uri, strlen(track_uri));
+    /* Repeated transfers to the currently audible song are idempotent.
+     * Avoid reloading the context and resetting the decoder or position.
+     * Publish the acknowledgement to keep remote control in sync. */
+    if (!paused && status_now.active && status_now.playing &&
+        !strcmp(status_now.track_id, track_uri + 14) &&
+        !strcmp(status_now.context_uri, context_uri)) {
+        log_printf("CONNECT: duplicate transfer ignored; keeping current playback\n");
+        if (online) put_state(4);
+        return;
+    }
     /* -1 disables the old index-zero fallback for incoming transfers. */
-    start_context(context_uri, track_uri, -1, (int)position, paused, shuffle, repeat);
+    start_context(context_uri, track_uri, -1, (int)position, paused,
+                  shuffle, repeat, 1);
 }
 
 static void handle_play(const char *json)
@@ -657,7 +684,7 @@ static void handle_play(const char *json)
     /* Explicit PLAY may omit a track identifier; retain its index/first-track
      * fallback. Incoming TRANSFER does not use this fallback. */
     start_context(context_uri, track_uri, index >= 0 ? index : 0,
-                  seek, 0, -1, -1);
+                  seek, 0, -1, -1, 0);
 }
 
 /* A player command; returns 1 when handled. */
@@ -889,6 +916,7 @@ static void run_dealer(void)
     static uint8_t rx[RX_CAP];
     static char msg[MSG_CAP + 1];
     online = 0;
+    last_server_owner = -1;
     connection_id[0] = '\0';
     ws_sock = http_connect(DEALER_HOST, 443);
     if (ws_sock < 0) return;
