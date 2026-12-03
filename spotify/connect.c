@@ -413,6 +413,19 @@ static int put_state(int reason)
 {
     static uint8_t body[4096], cluster[65536];
     connect_status s = status_now;
+    if (reason == 7) {
+        /* BECAME_INACTIVE is not a standard player-state update: Spotify
+         * exposes a separate endpoint and returns HTTP 204 on success.
+         * A regular PUT /devices/<id> with is_active=false was HTTP 422. */
+        int st = spotify_sp_put_state_inactive(session->client_token, session->access_token,
+                                                SPOTIFY_DEVICE_ID, connection_id);
+        log_printf("CONNECT: inactive endpoint HTTP %d\n", st);
+        if (st == 204) {
+            status_sent = s;
+            sent_at_ms = now_ms();
+        }
+        return st;
+    }
     if (++put_message_id == 0) ++put_message_id;
     if (s.active && !status_sent.active) started_playing_at = now_ms();
     size_t len = build_state(body, sizeof body, reason, &s);
@@ -614,8 +627,10 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
 static void handle_transfer(const uint8_t *data, size_t len)
 {
     char context_uri[96] = "", track_uri[64] = "";
-    char gid_uri[64] = "";
-    int64_t timestamp = 0, position = 0;
+    char gid_uri[64] = "", associated_uri[64] = "", associated_gid_uri[64] = "";
+    int64_t timestamp = 0, position = 0, associated_position = 0;
+    int has_playback = 0, has_timestamp = 0, has_position = 0;
+    int has_associated_position = 0;
     int paused = 0, shuffle = -1, repeat = -1;
     pb_reader r;
     pb_field f;
@@ -635,24 +650,37 @@ static void handle_transfer(const uint8_t *data, size_t len)
             }
             repeat = rt ? 2 : rc ? 1 : 0;
         } else if (f.field == 2) {      /* Playback */
+            has_playback = 1;
             while (pb_next(&in, &g) == 1) {
-                if (g.field == 1 && g.wire == 0) timestamp = (int64_t)g.varint;
-                if (g.field == 2 && g.wire == 0) position = (int32_t)g.varint;
+                if (g.field == 1 && g.wire == 0) {
+                    timestamp = (int64_t)g.varint;
+                    has_timestamp = 1;
+                }
+                if (g.field == 2 && g.wire == 0) {
+                    position = (int32_t)g.varint;
+                    has_position = 1;
+                }
                 if (g.field == 4 && g.wire == 0) paused = g.varint != 0;
-                if (g.field == 5 && g.wire == 2) {
-                    /* ContextTrack: uri=1, uid=2, gid=3. A desktop client
-                     * can send an empty uri but a valid GID instead. */
+                if ((g.field == 5 || g.field == 6) && g.wire == 2) {
+                    /* Both current and associated track are ContextTrack:
+                     * URI=1, GID=3. Never substitute associated position
+                     * unless the two song identities actually agree. */
+                    char *target_uri = g.field == 5 ? track_uri : associated_uri;
+                    char *target_gid = g.field == 5 ? gid_uri : associated_gid_uri;
                     pb_reader track;
                     pb_field t;
                     pb_init(&track, g.data, g.len);
                     while (pb_next(&track, &t) == 1) {
                         if (t.wire != 2) continue;
                         if (t.field == 1 && t.len > 0)
-                            copy_text(track_uri, sizeof track_uri,
-                                      (const char *)t.data, t.len);
+                            copy_text(target_uri, 64, (const char *)t.data, t.len);
                         if (t.field == 3 && t.len == 16u)
-                            gid_to_track_uri(t.data, gid_uri);
+                            gid_to_track_uri(t.data, target_gid);
                     }
+                }
+                if (g.field == 7 && g.wire == 0) {
+                    associated_position = (int32_t)g.varint;
+                    has_associated_position = 1;
                 }
             }
         } else if (f.field == 3) {      /* Session: context 2 { uri 1 } */
@@ -670,6 +698,18 @@ static void handle_transfer(const uint8_t *data, size_t len)
     if (!valid_track_uri(track_uri)) {
         log_printf("CONNECT: transfer contains no valid current track (URI/GID)\n");
         return;
+    }
+    int same_associated_track =
+        (valid_track_uri(associated_uri) && !strcmp(track_uri, associated_uri)) ||
+        (valid_track_uri(associated_gid_uri) && !strcmp(track_uri, associated_gid_uri));
+    log_printf("CONNECT: transfer fields playback=%d timestamp=%d position=%d associated_position=%d associated_same_track=%d\n",
+               has_playback, has_timestamp, has_position,
+               has_associated_position, same_associated_track);
+    if ((!has_position || position == 0) && has_associated_position &&
+        associated_position > 0 && same_associated_track) {
+        position = associated_position;
+        log_printf("CONNECT: using associated position for matching current track (%d ms)\n",
+                   (int)position);
     }
     /* Only extrapolate a recent, sane sender timestamp. An incorrect PSP
      * clock must not produce a negative or multi-hour seek. */
@@ -1060,14 +1100,19 @@ static void run_dealer(void)
         }
         /* Publish what the UI plays, at most twice a second. */
         if (online && status_seq != status_sent_seq && now_ms() - sent_at_ms > 500) {
-            status_sent_seq = status_seq;
+            unsigned int publishing_seq = status_seq;
             if (status_changed()) {
-                /* Notify Connect explicitly when playback moved off the PSP.
-                 * PLAYER_STATE_CHANGED with is_active=true after a release
-                 * was the old contradictory behavior. */
+                /* Only mark a status as published once Spotify accepted it.
+                 * A failed inactive request must remain eligible for retry. */
                 int reason = status_sent.active && !status_now.active
                            ? 7 /* BECAME_INACTIVE */ : 4 /* PLAYER_STATE_CHANGED */;
-                put_state(reason);
+                int st = put_state(reason);
+                if (st == 200 || (reason == 7 && st == 204))
+                    status_sent_seq = publishing_seq;
+                else
+                    sent_at_ms = now_ms(); /* avoid tight retries on HTTP failure */
+            } else {
+                status_sent_seq = publishing_seq;
             }
         }
     }
