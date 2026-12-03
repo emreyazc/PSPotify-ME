@@ -28,6 +28,7 @@ typedef struct {
     /* CONNECT_PLAY: valid until connect_command_done() */
     const spotify_track *tracks;
     int count, index, position_ms, paused;
+    int is_transfer;          /* only repeat transfers are idempotent */
     int shuffle, repeat;    /* -1: leave as is */
     char context_uri[96];
 } connect_command;
