@@ -98,3 +98,77 @@ birlikte doğrulanmadan tamamlandı sayılmayacak.
 - https://protodoc.io/devgianlu/go-librespot/spotify.connectstate
 - https://github.com/librespot-org/librespot/blob/dev/connect/src/state.rs
 - https://github.com/librespot-org/librespot/blob/dev/connect/src/spirc.rs
+
+## 03.12.2026 07:40 hardware follow-up — BG-23 first test
+
+**Test done:** Build + SHA256 installation of commit `91d8f21` succeeded.
+User observed PC still played after PSP selected; desktop picker never confirmed
+connected. This **refutes the claim that adding session_id and request message_id
+alone can complete handoff**.
+
+User-provided filtered log:
+- `19.321`: NEW_DEVICE status HTTP 200; `owner=2` = another active device,
+  `session_match=0`, `need_full=1`.
+- `33.773`: first inbound `transfer`; valid GID, starting at 0s.
+- `36.505`: local PSP plays `queue[499]`.
+- `39.693`: PSP reports active=1 but server reply still `owner=2`,
+  `session_match=0`, `need_full=1`.
+- `47.077`: retry for same song was ignored correctly; no restart.
+- `51.086`: remote cluster reports other owner; code issues
+  `CONNECT_RELEASE`; local stream stops with PLAYER_STOPPED.
+- `57.098` and `70.478`: more transfers for the same song at
+  63 and 97 seconds (PC still owns it); `60.220, 62.556, 73.568, 75.895`
+  all still `owner=2, session_match=0, need_full=1`.
+- `99.297`: `PLAYER: stopped` and `UI: track ended (1)`;
+  this is a **manual/control stop**, not confirmed natural EOF.
+- `0 waits`: streaming is not implicated in this capture.
+
+**Protocol cross-check:** Cluster field 2 is active_device_id, field 3
+is PlayerState with session_id field 23, field 8 is
+need_full_player_state. The parse is compatible with the published schema.
+`session_match=0` while another device is active may be perfectly normal;
+the mismatch is **not proof our session_id is invalid**.
+`need_full=1` is the server's request for a full player state and does
+not itself prove an error; it still matters because PSP sends a very
+minimal PlayerState. The user's filtered output excludes
+`CONNECT: state update HTTP ...` failures, so inactive PUT status
+after release **cannot be verified from this excerpt**.
+
+### Safely staged source follow-up — NOT YET BUILT/TESTED
+
+Commit `dc8b1970418e06f0b88cccc7f032594925bab345`:
+- `connect_session_id`: from 22-character base62 to **32-character
+  lowercase hexadecimal**, matching session IDs commonly observed in
+  compatible librespot clients; still stable throughout WebSocket retries.
+- `Capabilities.needs_full_player_state` proto field 22 set to true,
+  matching librespot's corresponding capability. This does **not**
+  implement full prev/next/context support by itself. Experimental
+  compatibility step, not a proven ownership fix.
+- Legacy `SPOTIFY_DEVICE_ID` and saved Spotify credentials **not touched**.
+
+**Priority suspect not yet changed:** `spotify/config.h` sets
+`SPOTIFY_DEVICE_ID = "sony-psp-3000-media-engine"` rather than
+a 40-character lowercase hexadecimal ID. Librespot and another open-source
+Connect session client commonly use/expects 40 hex. This is a **protocol
+compatibility hypothesis only**, not proof this ID causes the failure:
+Spotify clearly advertises PSP in the picker. This identifier is reused
+for AP login and persistent credential blob encryption, so a change can
+invalidate the saved login. Do not change it without designing
+an isolated identity migration and preserving the original `spotify.cfg`
+and rollback EBOOT. No config deletion or blind re-pairing.
+
+**Important state-machine issue:** `handle_cluster()` currently posts
+`CONNECT_RELEASE` whenever a different device is active while PSP is
+playing. A transfer may still be pending with the previous PC active;
+this should eventually distinguish `PENDING`, `CONFIRMED`,
+and `REVOKED` via authoritative cluster/timestamps to avoid premature
+stop or two concurrent players. Not changed by the compatibility patch.
+
+**Next test:** compile, install with backup, once select PC -> PSP;
+check real PC audio / active device and PSP. Read owner/session/need_full,
+both state OK **and state update HTTP** lines. No further blind
+retry loops until a specific protocol difference is isolated.
+
+**Startup UI backlog remains active:** replace black debug screen and
+small white text with PSPotify splash; see BG-22 deep audit, section 5.
+
