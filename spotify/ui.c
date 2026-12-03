@@ -122,6 +122,9 @@ static player_control control;
 static volatile int request_index = -1;
 static volatile int current_index = -1;
 static volatile play_state_t play_state = PS_IDLE;
+/* Another Spotify Connect target won ownership. The PSP must report
+ * is_active=false, not just a paused track it no longer controls. */
+static int connect_playback_released;
 static volatile int player_quit;
 /* The UI and thumbnail worker share this; playback cover downloads are separate. */
 static volatile int thumbs_enabled = 1;
@@ -1450,6 +1453,7 @@ static int player_thread(SceSize args, void *argp)
 static void start_track(int queue_idx)
 {
     if (queue_idx < 0 || queue_idx >= queue_len) return;
+    connect_playback_released = 0; /* a new local/remote play takes control */
     request_index = queue_idx;
     control.stop = 1;           /* ends the current track, if any */
 }
@@ -2295,6 +2299,20 @@ static void handle_connect(void)
     if (!connect_poll(&c)) return;
     switch (c.type) {
     case CONNECT_PLAY:
+        /* Spotify may resend the same transfer while its picker displays
+         * "Connecting". Do not restart the same active track or seek back
+         * to an old sender position. Explicit PLAY still starts afresh. */
+        if (c.is_transfer && !connect_playback_released && !control.stop &&
+            current_index >= 0 && current_index < queue_len &&
+            c.index >= 0 && c.index < c.count &&
+            play_state != PS_IDLE && play_state != PS_ERROR &&
+            !strcmp(queue[current_index].id, c.tracks[c.index].id) &&
+            !strcmp(queue_uri, c.context_uri)) {
+            if (c.paused) control.paused = 1;
+            connect_command_done();
+            log_printf("CONNECT: duplicate active track transfer skipped by UI\n");
+            break;
+        }
         if (c.shuffle >= 0) prefs[PREF_SHUFFLE] = c.shuffle;
         if (c.repeat >= 0) prefs[PREF_REPEAT] = c.repeat;
         start_at_ms = c.position_ms;
@@ -2303,8 +2321,15 @@ static void handle_connect(void)
         connect_command_done();
         break;
     case CONNECT_PAUSE:
-    case CONNECT_RELEASE:
         control.paused = 1;
+        break;
+    case CONNECT_RELEASE:
+        /* Stop the decoder and relinquish cluster ownership. Merely
+         * pausing leaves is_active=1 and makes devices fight each other. */
+        connect_playback_released = 1;
+        control.paused = 1;
+        control.stop = 1;
+        log_printf("CONNECT: release: stopping playback and reporting inactive\n");
         break;
     case CONNECT_RESUME:
         control.paused = 0;
@@ -2339,7 +2364,8 @@ static void report_connect(void)
     connect_status s;
     memset(&s, 0, sizeof s);
     const int idx = current_index;
-    s.active = idx >= 0 && idx < queue_len && play_state != PS_IDLE;
+    s.active = !connect_playback_released &&
+               idx >= 0 && idx < queue_len && play_state != PS_IDLE;
     if (s.active) {
         copy_text(s.track_id, sizeof s.track_id, queue[idx].id);
         copy_text(s.context_uri, sizeof s.context_uri, queue_uri);
