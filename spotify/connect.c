@@ -42,7 +42,7 @@ static volatile unsigned int status_seq;
 static unsigned int status_sent_seq;
 static int64_t sent_at_ms, started_playing_at;
 static int last_server_owner = -1; /* -1 missing, 0 empty, 1 PSP, 2 other */
-static char connect_session_id[23]; /* one session per receiver start, across WS reconnects */
+static char connect_session_id[33]; /* 32 hex chars, stable across WS reconnects */
 static unsigned int put_message_id; /* monotonic per registered receiver */
 static char last_command_device[64];
 static unsigned int last_command_id;
@@ -338,6 +338,7 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
     pbw_bool(&caps, 16, 1);                     /* is_controllable */
     pbw_bool(&caps, 19, 1);                     /* supports_transfer_command */
     pbw_bool(&caps, 20, 1);                     /* supports_command_request */
+    pbw_bool(&caps, 22, 1);                     /* needs_full_player_state */
     pbw_bool(&caps, 25, 1);                     /* supports_set_options_command */
 
     pbw info = { info_buf, 0, sizeof info_buf, 0 };
@@ -1106,11 +1107,10 @@ void connect_start(spotify_ctx *ctx, const char *name)
     /* Spotify's PlayerState requires a stable session identifier; do not
      * regenerate it on every websocket reconnect or state publication.
      * This is a correlation ID, not an authentication secret. */
-    static const char chars[] =
-        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    for (int i = 0; i < 22; ++i)
-        connect_session_id[i] = chars[next_random() % 62u];
-    connect_session_id[22] = '\0';
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i)
+        connect_session_id[i] = hex[next_random() & 15u];
+    connect_session_id[32] = '\0';
     put_message_id = 0;
     last_command_id = 0;
     last_command_device[0] = '\0';
