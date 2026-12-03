@@ -145,3 +145,22 @@ Spotify desktop remaining stuck on "Connecting" may involve additional
 session/cluster protocol differences. Do not claim full Connect compliance
 until the next real-device test. Keep `debug = on` until diagnosed, then
 turn it off to avoid sustained memory-stick writes.
+
+## Current audit / next work (03 December 2026, 07:22 hardware log)
+
+The newer EBOOT was **built, installed, and hardware tested**. It correctly
+resolved the transferred track from GID and ignored repeated transfers without
+restarting audio. However, the **desktop continued to play simultaneously with
+PSP and remained "Connecting"**, then Spotify reported another active device;
+the PSP stopped and relinquished control. Thus **full Connect handoff is NOT
+verified**. In the log `queue[499]` was seen; the fixed-size queue can lose
+next-track ordering, but the observed stop was due to `CONNECT_RELEASE`, not a
+proven natural end-of-track.
+
+Deep root-cause audit, prioritized implementation / test plan, and the separately
+requested **black-screen / white technical startup text replacement** backlog:
+[BG-22 Connect deep audit (03 December 2026)](BG-22-CONNECT-DEEP-AUDIT-2026-12-03.md).
+
+This section supersedes the earlier "NOT yet cross-compiled or hardware tested"
+status statements above for the duplicate-transfer / ownership patch only.
+**Do not modify GAME / USER background PRX while solving this EBOOT issue.**
