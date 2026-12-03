@@ -251,3 +251,68 @@ Reference implementation for inactive:
 **Still on backlog:** Replace startup black background / white small
 technical lines with PSPotify graphical splash (BG-22 deep audit §5).
 
+
+## 04.12.2026 — confirmed seek, context truncation and empty PUT framing
+
+Device test following installation backup `20261204_000836` (head `503e3df`):
+- `19.357`: server clock correction -23,412,724 ms (~6 h 30 min 13 s).
+  This merits a separate RTC / sender timestamp check. It is not evidence
+  by itself that the offset algorithm or Spotify's timestamp is incorrect.
+- `56.982`: transfer Playback has timestamp and position, no associated
+  position; resolved position 4806 ms. `63.037`: decoder seeks to 5 s.
+  Decoder seek works; PC's observed progress still differs. The log does
+  not disclose the raw position or time delta separately.
+- `61.215`: exact transferred track outside loaded context. This
+  **confirms** the 500-track truncation / insertion-at-last-slot defect
+  for this test. Never treat local slot 499 as Spotify's real context index.
+- `64.104`, `70.725`: owner=2, session_match=0, need_full=1.
+  The PC remains the active player; adding fields and changing session
+  ID representation has not fixed ownership.
+- `104.539` cluster says another device active; `104.563` playback stops
+  at position 47 s, with no buffering waits. ~43 s elapsed since UI start.
+- From `105.228`: explicit inactive PUT returns HTTP 411 repeatedly.
+  This is a new transport error, not a successful relinquishment.
+- `141.454` local play request is separate from transfer test.
+
+### Concrete fixes applied; not built or tested yet
+
+- `9ba4527`: `spotify/http.c` previously appended Content-Length only
+  for non-null body or POST. Inactive PUT passes NULL and length 0,
+  so the header was absent. Empty PUT now carries Content-Length: 0.
+  HTTP 204 is also recognized as bodyless at end of headers; do not
+  await EOF on keep-alive. Invalid nonempty framing is refused.
+- `7cfe687`: exponential state-write retry delay (2,4,8,16,30 s cap)
+  on monotonic PSP timer, keeping last successful state timestamp.
+  HTTP 200 normal / 204 inactive success clears retry delay.
+  Redacts Dealer pusher connection URI from future logs.
+  No audio / GAME or USER PRX binary changes.
+
+### Architecture comparison — stop relying on guessed identity fields
+
+Reference librespot source (`connect/src/spirc.rs` handle_transfer,
+handle_activate, handle_disconnect; `connect/src/state.rs` set_status,
+reset_playback_to_position, became_inactive):
+- Activates receiver on incoming transfer, keeps transfer/session data,
+  schedules asynchronous context resolve, loads current track.
+  PSP instead synchronously resolves/loads up to 500 tracks, discards
+  most transfer session/queue fields, and only publishes active after UI
+  playback. This is a concrete architectural difference, not a proven
+  causal explanation for Spotify leaving ownership on PC.
+- Reference publishes player context index, real prev/next tracks and
+  updates restrictions/queue revision as context resolves. PSP does not.
+- Reference also stops on another active device; ignoring that cluster
+  indefinitely would only create persistent double playback.
+- Reference disconnect sends stopped state before explicit inactive.
+  PSP currently stops local audio and sends inactive endpoint; revisit
+  transition order and cluster authority together.
+- Investigate fresh, same-source PlayerState position/timestamp vs incoming
+  raw transfer position; no blindly reusing stale cluster positions.
+- Next meaningful feature package: preserve incoming track UID and context,
+  true queue/window ordering, and publish accurate loading / ready state
+  while resolving context asynchronously. Design and test these together,
+  instead of repeating speculative session-ID formatting changes.
+
+Do not claim ownership or position fixed by the HTTP patch.
+No need to repeat the entire user test for a mere transport change;
+verify new transport on next substantive Connect package. The startup
+black-screen/white-text splash backlog remains open (BG-22 audit §5).
