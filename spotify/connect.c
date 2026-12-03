@@ -45,7 +45,15 @@ static SceInt64 next_state_attempt_us;
 static unsigned int state_retry_seconds;
 static int64_t sent_at_ms, started_playing_at;
 static int last_server_owner = -1; /* -1 missing, 0 empty, 1 PSP, 2 other */
-static char connect_session_id[33]; /* 32 hex chars, stable across WS reconnects */
+static char connect_session_id[33]; /* local fallback, stable across WS reconnects */
+/* Session-scoped data from the actual transfer. Retain it across tracks in
+ * this context, not across unrelated local playback or inactive sessions. */
+static char transferred_session_id[128], transferred_context[96],
+            transferred_context_url[512];
+static uint8_t transferred_origin[512];
+static size_t transferred_origin_len;
+static int ownership_confirmed;
+static int64_t transfer_anchor_ms;
 /* Protect the first loading report from stale UI state until its command
  * is consumed. Only the Dealer thread owns these values. */
 static char pending_track[24];
@@ -447,6 +455,47 @@ static void write_provided(pbw *player, unsigned int field, const char *id,
     pbw_msg(player, field, &track);
 }
 
+/* The transfer and connectstate PlayOrigin messages share fields 1-8.
+ * Re-encode known string fields; use the actual command sender as field 6,
+ * as go-librespot does. Never log or store origin/session data on disk. */
+static void save_transfer_origin(const uint8_t *data, size_t len)
+{
+    pbw w = { transferred_origin, 0, sizeof transferred_origin, 0 };
+    if (data && len) {
+        pb_reader r;
+        pb_field f;
+        pb_init(&r, data, len);
+        while (pb_next(&r, &f) == 1) {
+            if (f.wire == 2 && f.field >= 1 && f.field <= 8 && f.field != 6)
+                pbw_bytes(&w, f.field, f.data, f.len);
+        }
+    }
+    pbw_str(&w, 6, last_command_device);
+    transferred_origin_len = w.overflow ? 0 : w.len;
+}
+
+static void clear_transfer_session(void)
+{
+    transferred_session_id[0] = '\0';
+    transferred_context[0] = '\0';
+    transferred_context_url[0] = '\0';
+    transferred_origin_len = 0;
+    transfer_anchor_ms = 0;
+    ownership_confirmed = 0;
+}
+
+static int uses_transfer_session(const connect_status *s)
+{
+    return s->active && transferred_context[0] &&
+           !strcmp(s->context_uri, transferred_context);
+}
+
+static const char *state_session_id(const connect_status *s)
+{
+    return uses_transfer_session(s) && transferred_session_id[0] ?
+           transferred_session_id : connect_session_id;
+}
+
 /* PutStateRequest (connect.proto) for this device and what it plays. */
 static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_status *s)
 {
@@ -490,10 +539,15 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
 
         pbw_uint(&player, 1, (uint64_t)now);
         pbw_str(&player, 2, s->context_uri);
-        if (s->context_uri[0]) {
-            snprintf(url, sizeof url, "context://%s", s->context_uri);
+        if (uses_transfer_session(s) && transferred_context_url[0]) {
+            pbw_str(&player, 3, transferred_context_url);
+        } else {
+            snprintf(url, sizeof url, "context://%s",
+                     s->context_uri[0] ? s->context_uri : "spotify:unknown");
             pbw_str(&player, 3, url);
         }
+        if (uses_transfer_session(s) && transferred_origin_len)
+            pbw_bytes(&player, 5, transferred_origin, transferred_origin_len);
         if (s->has_context_index && s->context_index >= 0) {
             uint8_t index_buf[24];
             pbw index = { index_buf, 0, sizeof index_buf, 0 };
@@ -501,7 +555,7 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
             pbw_msg(&player, 6, &index);
         }
         write_provided(&player, 7, s->track_id, s->track_uid, s->queued_current);
-        pbw_double(&player, 9, s->playing ? 1.0 : 0.0); /* playback_speed */
+        pbw_double(&player, 9, s->playing && !s->buffering ? 1.0 : 0.0); /* playback_speed */
         pbw_uint(&player, 10, s->position_ms);  /* position_as_of_timestamp */
         pbw_uint(&player, 11, s->duration_ms);
         pbw_bool(&player, 12, 1);               /* is_playing (a track is loaded) */
@@ -517,9 +571,8 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
         pbw_str(&player, 24, revision);
         pbw_uint(&player, 25, s->position_ms);
     }
-    /* The Connect cluster tracks the session even before the first song.
-     * An empty session_id leaves the PC waiting for ownership handoff. */
-    pbw_str(&player, 23, connect_session_id);
+    /* Preserve the original transferred session when provided. */
+    pbw_str(&player, 23, state_session_id(s));
     pbw_bool(&player, 15, 1);                 /* is_system_initiated */
 
     pbw device = { device_buf, 0, sizeof device_buf, 0 };
@@ -558,11 +611,14 @@ static int put_state_snapshot(int reason, const connect_status *snapshot)
         if (st == 204) {
             status_sent = s;
             sent_at_ms = now_ms();
+            clear_transfer_session();
         }
         return st;
     }
     if (++put_message_id == 0) ++put_message_id;
     if (s.active && !status_sent.active) started_playing_at = now_ms();
+    if (s.active && transferred_context[0] && !uses_transfer_session(&s))
+        clear_transfer_session();
     size_t len = build_state(body, sizeof body, reason, &s);
     if (!len) return -1;
     size_t reply_len = 0;
@@ -588,13 +644,15 @@ static int put_state_snapshot(int reason, const connect_status *snapshot)
                        owner == 0 ? "empty" : "field-missing");
             last_server_owner = owner;
         }
+        if (owner == 1 && s.active) ownership_confirmed = 1;
+        const char *published_session = state_session_id(&s);
         const uint8_t *player_msg = NULL, *sid = NULL;
         size_t player_len = 0, sid_len = 0;
         int remote_session = -1; /* -1 not supplied, 0 different, 1 same */
         if (pb_find_bytes(cluster, reply_len, 3, &player_msg, &player_len) == 0 &&
             pb_find_bytes(player_msg, player_len, 23, &sid, &sid_len) == 0)
-            remote_session = (sid_len == strlen(connect_session_id) &&
-                              !memcmp(sid, connect_session_id, sid_len)) ? 1 : 0;
+            remote_session = (sid_len == strlen(published_session) &&
+                              !memcmp(sid, published_session, sid_len)) ? 1 : 0;
         int need_full = -1;
         pb_reader cr;
         pb_field cf;
@@ -605,6 +663,12 @@ static int put_state_snapshot(int reason, const connect_status *snapshot)
         log_printf("CONNECT: cluster reply=%uB owner=%d session_match=%d need_full=%d put_id=%u ack_id=%u sender=%d\n",
                    (unsigned int)reply_len, owner, remote_session, need_full,
                    put_message_id, last_command_id, last_command_device[0] != 0);
+        log_printf("CONNECT: state payload=%uB original_session=%d ownership_confirmed=%d source_anchor_delta=%lld ms\n",
+                   (unsigned int)len,
+                   uses_transfer_session(&s) && transferred_session_id[0],
+                   ownership_confirmed,
+                   (long long)(transfer_anchor_ms > 0 && source_state.timestamp_ms > 0 ?
+                       source_state.timestamp_ms - transfer_anchor_ms : 0));
         status_sent = s;
         sent_at_ms = now_ms();
         /* No credentials or song IDs: diagnose whether the Connect cluster
@@ -1064,8 +1128,9 @@ static int handle_transfer(const uint8_t *data, size_t len)
 {
     char context_uri[96] = "", track_uri[64] = "";
     char current_uid[96] = "", session_uid[96] = "";
-    const uint8_t *context_data = NULL, *queue_data = NULL;
-    size_t context_len = 0, queue_len = 0;
+    const uint8_t *context_data = NULL, *queue_data = NULL, *origin_data = NULL;
+    size_t context_len = 0, queue_len = 0, origin_len = 0;
+    char original_session[128] = "", context_url[512] = "";
     char gid_uri[64] = "", associated_uri[64] = "", associated_gid_uri[64] = "";
     int64_t timestamp = 0, position = 0, associated_position = 0;
     int has_playback = 0, has_timestamp = 0, has_position = 0;
@@ -1133,6 +1198,15 @@ static int handle_transfer(const uint8_t *data, size_t len)
                 copy_text(context_uri, sizeof context_uri, (const char *)uri, uri_len);
             if (pb_find_bytes(f.data, f.len, 3, &uid, &uid_len) == 0)
                 copy_text(session_uid, sizeof session_uid, (const char *)uid, uid_len);
+            if (pb_find_bytes(f.data, f.len, 9, &uid, &uid_len) == 0 &&
+                uid_len < sizeof original_session)
+                copy_text(original_session, sizeof original_session,
+                          (const char *)uid, uid_len);
+            if (context_data &&
+                pb_find_bytes(context_data, context_len, 2, &uri, &uri_len) == 0 &&
+                uri_len < sizeof context_url)
+                copy_text(context_url, sizeof context_url, (const char *)uri, uri_len);
+            pb_find_bytes(f.data, f.len, 1, &origin_data, &origin_len);
         } else if (f.field == 4) {
             queue_data = f.data;
             queue_len = f.len;
@@ -1188,6 +1262,17 @@ static int handle_transfer(const uint8_t *data, size_t len)
         log_printf("CONNECT: duplicate transfer ignored; keeping current playback\n");
         return online && put_state(4) == 200;
     }
+    clear_transfer_session();
+    copy_text(transferred_session_id, sizeof transferred_session_id,
+              original_session, strlen(original_session));
+    copy_text(transferred_context, sizeof transferred_context,
+              context_uri, strlen(context_uri));
+    copy_text(transferred_context_url, sizeof transferred_context_url,
+              context_url, strlen(context_url));
+    save_transfer_origin(origin_data, origin_len);
+    transfer_anchor_ms = has_timestamp ? timestamp : 0;
+    log_printf("CONNECT: transfer session original_present=%d context_url_present=%d origin_present=%d\n",
+               original_session[0] != 0, context_url[0] != 0, transferred_origin_len != 0);
     /* Session UID is a context anchor, not the UID of a queued song.
      * Prefer the UID attached to Playback.current_track. */
     if (!current_uid[0] && session_uid[0] && !queue_len)
@@ -1312,13 +1397,24 @@ static int ws_send(int opcode, const void *data, size_t len)
     return tls_write_all(ws, frame, h + len);
 }
 
-static void reply(const char *key, int success)
+static int reply(const char *key, int success)
 {
-    char msg[384];
+    char msg[768];
+    /* The reply key is a JSON string. Re-escape the decoded key. */
+    char escaped[512];
+    size_t j = 0;
+    for (size_t i = 0; key[i]; ++i) {
+        unsigned char ch = (unsigned char)key[i];
+        if (ch < 0x20 || j + 2 >= sizeof escaped) return -1;
+        if (ch == '"' || ch == '\\') escaped[j++] = '\\';
+        escaped[j++] = (char)ch;
+    }
+    escaped[j] = '\0';
     int n = snprintf(msg, sizeof msg,
-                     "{\"type\":\"reply\",\"key\":\"%s\",\"payload\":{\"success\":%s}}", key,
+                     "{\"type\":\"reply\",\"key\":\"%s\",\"payload\":{\"success\":%s}}", escaped,
                      success ? "true" : "false");
-    if (n > 0 && (size_t)n < sizeof msg) ws_send(1, msg, (size_t)n);
+    if (n <= 0 || (size_t)n >= sizeof msg) return -1;
+    return ws_send(1, msg, (size_t)n);
 }
 
 /* ClusterUpdate { cluster 1 { active_device_id 2 } }: another device took
@@ -1339,12 +1435,18 @@ static void handle_cluster(const uint8_t *data, size_t len)
                    us ? "PSP" : "another player");
         last_active_is_us = us;
     }
+    if (us) ownership_confirmed = 1;
     if (!us && status_now.active && status_now.playing) {
+        log_printf("CONNECT: release ownership_confirmed=%d source_anchor_delta=%lld ms\n",
+                   ownership_confirmed,
+                   (long long)(transfer_anchor_ms > 0 && source_state.timestamp_ms > 0 ?
+                       source_state.timestamp_ms - transfer_anchor_ms : 0));
         connect_command c;
         memset(&c, 0, sizeof c);
         c.type = CONNECT_RELEASE;
         post(&c);
-        log_printf("CONNECT: another device took over\n");
+        log_printf("CONNECT: %s\n", ownership_confirmed ?
+                   "another device took over" : "handoff never confirmed; another player active");
     }
 }
 
@@ -1382,10 +1484,10 @@ static void handle_message(char *json)
             ok |= !strcmp(endpoint, known[i]);
         int transfer = ok && !strcmp(endpoint, "transfer");
         if (transfer) ok = handle_command(command);
-        reply(key, ok);
-        log_printf("CONNECT: request %s %s, reply %s%s\n", ident,
+        int reply_status = reply(key, ok);
+        log_printf("CONNECT: request %s %s, reply %s%s transport=%d\n", ident,
                    endpoint[0] ? endpoint : "?", ok ? "ok" : "failed",
-                   transfer ? " after state" : "");
+                   transfer ? " after state" : "", reply_status);
         if (ok && !transfer) handle_command(command);
         else if (!ok && !transfer) log_printf("CONNECT: request rejected or unsupported\n");
         free(payload);
@@ -1650,6 +1752,7 @@ void connect_start(spotify_ctx *ctx, const char *name)
     for (int i = 0; i < 32; ++i)
         connect_session_id[i] = hex[next_random() & 15u];
     connect_session_id[32] = '\0';
+    clear_transfer_session();
     put_message_id = 0;
     last_command_id = 0;
     last_command_device[0] = '\0';
