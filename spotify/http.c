@@ -495,7 +495,8 @@ static int open_once(http_stream *s, const char *method, const url_parts *u,
                      keep_alive ? "keep-alive" : "close");
     if (n < 0 || (size_t)n >= sizeof req) return -4;
     size_t used = (size_t)n;
-    if (body || strcmp(method, "POST") == 0) {
+    /* PUT can intentionally have an empty body (Connect inactive). */
+    if (body || strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) {
         n = snprintf(req + used, sizeof req - used, "Content-Length: %u\r\n",
                      (unsigned int)body_len);
         if (n < 0 || (size_t)n >= sizeof req - used) return -4;
@@ -561,6 +562,19 @@ static int open_once(http_stream *s, const char *method, const url_parts *u,
         }
     }
 
+    /* 204 is complete at the end of headers, not at connection close.
+     * A keep-alive server need not send Content-Length for this response. */
+    if (status == 204) {
+        if (s->chunked || (have_length && *content_length != 0)) {
+            log_printf("HTTP: invalid body framing on 204; response refused\n");
+            return -9;
+        }
+        *content_length = 0;
+        s->length_known = 1;
+        s->remaining = 0;
+        s->body_done = 1;
+        return status;
+    }
     if (s->chunked) {
         if (have_length) {
             log_printf("HTTP: ambiguous body framing; response refused\n");
