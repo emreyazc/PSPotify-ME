@@ -24,3 +24,8 @@ Build EBOOT only using `tools/build_bg20_eboot.ps1`; backup-install with `tools/
 4. `CONNECT: inactive endpoint HTTP 204` if relinquished; no repeated 411.
 5. Local play and games unaffected. No GAME/USER PRX installation change.
 If owner remains other, preserve full filtered log and focus next on actual state/identity acceptance. The startup black debug screen and white text replacement remains tracked in BG-22 audit.
+
+## Follow-up guards
+- Unshuffled album / Liked Songs / other context can reuse the existing bounded ID page, retaining a window only when the current URI has a single match; raw remote position is not asserted in that fallback.
+- Repeat-track remains available; repeat-context does not wrap a partial received window as if it were an entire playlist. Refill/true repeat-context and exact shuffled sequence remain follow-ups.
+- Explicit queued tracks do not advertise a fabricated context index. `transfer window` logs local current slot and verified source index separately.

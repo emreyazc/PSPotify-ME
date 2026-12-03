@@ -1350,14 +1350,15 @@ static int next_index(int idx, int automatic)
     int p = order_position(idx);
     if (p < 0) return -1;
     if (p + 1 < order_len) return order[p + 1];
-    return prefs[PREF_REPEAT] ? order[0] : -1;
+    /* An incoming bounded window is not the whole original context. */
+    return prefs[PREF_REPEAT] && !queue_preserve_order ? order[0] : -1;
 }
 
 static int prev_index(int idx)
 {
     int p = order_position(idx);
     if (p > 0) return order[p - 1];
-    return prefs[PREF_REPEAT] && order_len > 0 ? order[order_len - 1] : idx;
+    return prefs[PREF_REPEAT] && !queue_preserve_order && order_len > 0 ? order[order_len - 1] : idx;
 }
 
 /* Inserts a song to play after the current one and any songs queued before
@@ -2404,7 +2405,7 @@ static void report_connect(void)
         s.duration_ms = queue[idx].duration_ms;
         s.playing = pending ? !start_paused : !control.paused;
         s.queued_current = queued[idx] != 0;
-        if (queue_preserve_order && queue[idx].source_index >= 0) {
+        if (queue_preserve_order && !s.queued_current && queue[idx].source_index >= 0) {
             s.has_context_index = 1;
             s.context_index = queue[idx].source_index;
         }

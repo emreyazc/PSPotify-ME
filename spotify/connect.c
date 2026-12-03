@@ -548,8 +548,8 @@ static void post(const connect_command *c)
     mailbox_full = 1;
 }
 
-/* Loads a context's songs (with names) for CONNECT_PLAY. */
-static int load_context(const char *uri)
+/* Fetch IDs without loading metadata for all 500 entries. */
+static int load_context_ids(const char *uri)
 {
     while (play_tracks_busy && !quit) sceKernelDelayThread(10000);
     memset(play_tracks, 0, sizeof play_tracks);
@@ -564,7 +564,13 @@ static int load_context(const char *uri)
     else
         n = spotify_sp_context(session->client_token, session->access_token, uri, NULL, 0,
                                play_tracks, MAX_CONNECT_TRACKS);
-    if (n < 0) n = 0;
+    return n < 0 ? 0 : n;
+}
+
+/* Explicit remote PLAY retains its existing full-context behavior. */
+static int load_context(const char *uri)
+{
+    int n = load_context_ids(uri);
     for (int i = 0; i < n && !quit; i += SPOTIFY_DETAILS_BATCH) {
         int batch = n - i < SPOTIFY_DETAILS_BATCH ? n - i : SPOTIFY_DETAILS_BATCH;
         spotify_sp_track_details(session->client_token, session->access_token, &play_tracks[i],
@@ -828,6 +834,30 @@ static void start_transfer_window(const char *context_uri, const char *track_uri
                                            context_uri + 17, id, play_tracks,
                                            TRANSFER_WINDOW, TRANSFER_BEFORE, &idx);
             if (n > 0 && idx >= 0) source = "playlist-paged-uri";
+        } else {
+            /* Preserve normal album / Liked Songs transfer behavior when
+             * the exact current song can be found in the existing ID page.
+             * Do not fetch metadata for the whole 500-entry page. */
+            int loaded = load_context_ids(context_uri);
+            int found = -1, matches = 0;
+            for (int i = 0; i < loaded; ++i) {
+                if (!strcmp(play_tracks[i].id, id)) {
+                    found = i;
+                    ++matches;
+                }
+            }
+            if (matches == 1) {
+                int first = found > TRANSFER_BEFORE ? found - TRANSFER_BEFORE : 0;
+                n = loaded - first;
+                if (n > TRANSFER_WINDOW) n = TRANSFER_WINDOW;
+                memmove(play_tracks, play_tracks + first,
+                        (size_t)n * sizeof play_tracks[0]);
+                idx = found - first;
+                /* The older context scanner does not preserve raw page
+                 * positions, so these local indices are not Spotify indices. */
+                for (int i = 0; i < n; ++i) play_tracks[i].source_index = -1;
+                source = "context-id-page";
+            }
         }
     }
     if (n <= 0 || idx < 0 || idx >= n) {
@@ -880,8 +910,8 @@ static void start_transfer_window(const char *context_uri, const char *track_uri
         pending_until_us = sceKernelGetSystemTimeWide() + 5000000ll;
     play_tracks_busy = 1;
     post(&cmd);
-    log_printf("CONNECT: transfer window source=%s count=%d current=%d explicit=%d shuffle=%d position=%d ms\n",
-               source, n, idx, queued_count, shuffle, position_ms);
+    log_printf("CONNECT: transfer window source=%s count=%d current=%d source_index=%d explicit=%d shuffle=%d position=%d ms\n",
+               source, n, idx, play_tracks[idx].source_index, queued_count, shuffle, position_ms);
 }
 
 /* TransferState (transfer_state.proto): options 1, playback 2, session 3, queue 4. */
