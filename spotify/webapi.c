@@ -1122,6 +1122,94 @@ int spotify_sp_tracks(const char *client_token, const char *access_token,
     return r;
 }
 
+/* Bounded transfer lookup, separate from ordinary UI playlist loading.
+ * The playlist4 ListItems pos and item ordinals are retained; never claim
+ * our window's local slot is the remote context index. */
+int spotify_sp_playlist_window(const char *client_token, const char *access_token,
+                               const char *playlist_id, const char *track_id,
+                               spotify_track *out, int max, int before, int *current)
+{
+    enum { PAGE_SIZE = 300, MAX_PAGES = 10 };
+    static char url[192];
+    if (!out || !current || max <= 0 || before < 0 || before >= max ||
+        !playlist_id || !track_id) return -1;
+    *current = -1;
+    int count = 0, offset = 0, result = 0, pages = 0;
+    lock();
+    if (sp_headers(client_token, access_token, "application/x-protobuf") < 0) {
+        result = -1;
+        goto done;
+    }
+    for (; pages < MAX_PAGES && count < max; ++pages) {
+        int u = snprintf(url, sizeof url, SPCLIENT "/playlist/v2/playlist/%s"
+                         "?decorate=length&from=%d&length=%d",
+                         playlist_id, offset, PAGE_SIZE);
+        if (u < 0 || (size_t)u >= sizeof url) { result = -1; break; }
+        size_t len = 0;
+        int status = sp_get(url, &len);
+        if (status != 200) {
+            result = status < 0 ? status : -status;
+            break;
+        }
+        const uint8_t *contents;
+        size_t contents_len;
+        if (pb_find_bytes(resp_buf, len, 5, &contents, &contents_len) < 0) break;
+        int pos = -1, total = -1, truncated = 0, items = 0;
+        pb_reader r;
+        pb_field f;
+        pb_init(&r, resp_buf, len);
+        while (pb_next(&r, &f) == 1)
+            if (f.field == 2 && f.wire == 0 && f.varint <= 2147483647u)
+                total = (int)f.varint;
+        pb_init(&r, contents, contents_len);
+        while (pb_next(&r, &f) == 1) {
+            if (f.field == 1 && f.wire == 0 && f.varint <= 2147483647u)
+                pos = (int)f.varint;
+            if (f.field == 2 && f.wire == 0) truncated = f.varint != 0;
+        }
+        /* Some servers may ignore from/length. Refuse repeated/wrong pages
+         * rather than fabricate a context index. */
+        if (pos != offset) {
+            log_printf("CONNECT: playlist page offset mismatch (%d/%d)\n", pos, offset);
+            break;
+        }
+        pb_init(&r, contents, contents_len);
+        while (pb_next(&r, &f) == 1 && count < max) {
+            if (f.field != 3 || f.wire != 2) continue;
+            int source = pos + items++;
+            const uint8_t *uri;
+            size_t uri_len;
+            spotify_track t;
+            memset(&t, 0, sizeof t);
+            if (pb_find_bytes(f.data, f.len, 1, &uri, &uri_len) < 0 ||
+                track_uri_to_id(uri, uri_len, t.id) < 0) continue;
+            t.source_index = source;
+            if (*current < 0 && strcmp(t.id, track_id) == 0) {
+                *current = count;
+                out[count++] = t;
+            } else if (*current >= 0) {
+                out[count++] = t;
+            } else if (before > 0) {
+                if (count == before) {
+                    memmove(out, out + 1, (size_t)(before - 1) * sizeof out[0]);
+                    --count;
+                }
+                out[count++] = t;
+            }
+        }
+        if (!items || count >= max || (total >= 0 && offset + items >= total) ||
+            (!truncated && total < 0 && items < PAGE_SIZE)) break;
+        offset += items;
+    }
+    if (*current >= 0) result = count;
+    else if (result >= 0) result = 0;
+done:
+    unlock();
+    log_printf("CONNECT: playlist window pages=%d count=%d current=%d result=%d\n",
+               pages, count, *current, result);
+    return result;
+}
+
 /* Search the way Spotify's clients open a search as a playback context:
  * GET /context-resolve/v1/spotify:search:<query> returns JSON pages whose
  * tracks carry "uri": "spotify:track:<id>". Only songs come back. */

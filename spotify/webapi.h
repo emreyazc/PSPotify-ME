@@ -97,6 +97,13 @@ int spotify_sp_playlists(const char *client_token, const char *access_token,
 int spotify_sp_tracks(const char *client_token, const char *access_token,
                       const char *username, const char *playlist_id,
                       spotify_track *out, int max);
+/* Find a track in a large playlist by paging its actual item sequence.
+ * Only a bounded window is retained. Returns count, 0 if not found,
+ * negative on API failure; *current is the local slot (not Spotify index).
+ * URI-only matching cannot distinguish repeated occurrences. */
+int spotify_sp_playlist_window(const char *client_token, const char *access_token,
+                               const char *playlist_id, const char *track_id,
+                               spotify_track *out, int max, int before, int *current);
 /* Recently played track IDs (most recent first), with repeated IDs
  * collapsed to their latest occurrence. Names come from track_details.
  * Returns a negative status on network/API failure. */

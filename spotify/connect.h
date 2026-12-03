@@ -22,6 +22,8 @@ typedef enum {
     CONNECT_RELEASE         /* another device took over playback */
 } connect_command_type;
 
+#define CONNECT_NEIGHBORS 8
+
 typedef struct {
     connect_command_type type;
     int value;
@@ -29,14 +31,29 @@ typedef struct {
     const spotify_track *tracks;
     int count, index, position_ms, paused;
     int is_transfer;          /* only repeat transfers are idempotent */
+    int preserve_order;       /* an incoming queue is already in play order */
+    int explicit_first, explicit_count; /* actual TransferState.queue items */
+    char current_uid[96];     /* UID of initial transferred track */
     int shuffle, repeat;    /* -1: leave as is */
     char context_uri[96];
 } connect_command;
+
+typedef struct {
+    char id[24];
+    int queued;
+} connect_neighbor;
 
 /* What the UI is playing, sent to the Spotify apps when it changes. */
 typedef struct {
     int active;             /* a track is loaded (playing or paused) */
     int playing;
+    int buffering;
+    int queued_current;
+    int has_context_index, context_index;
+    char track_uid[96];
+    unsigned int queue_revision;
+    int prev_count, next_count;
+    connect_neighbor prev[CONNECT_NEIGHBORS], next[CONNECT_NEIGHBORS];
     char track_id[24];
     char context_uri[96];
     unsigned int position_ms, duration_ms;

@@ -46,6 +46,10 @@ static unsigned int state_retry_seconds;
 static int64_t sent_at_ms, started_playing_at;
 static int last_server_owner = -1; /* -1 missing, 0 empty, 1 PSP, 2 other */
 static char connect_session_id[33]; /* 32 hex chars, stable across WS reconnects */
+/* Protect the first loading report from stale UI state until its command
+ * is consumed. Only the Dealer thread owns these values. */
+static char pending_track[24];
+static SceInt64 pending_until_us;
 static unsigned int put_message_id; /* monotonic per registered receiver */
 static char last_command_device[64];
 static unsigned int last_command_id;
@@ -325,11 +329,25 @@ static void pbw_msg(pbw *w, unsigned int field, const pbw *inner)
 
 /* ------------------------------------------------------------ state */
 
+/* ProvidedTrack in PlayerState (URI, UID when known, provider). */
+static void write_provided(pbw *player, unsigned int field, const char *id,
+                           const char *uid, int queued)
+{
+    uint8_t buf[192];
+    pbw track = { buf, 0, sizeof buf, 0 };
+    char uri[48];
+    snprintf(uri, sizeof uri, "spotify:track:%s", id);
+    pbw_str(&track, 1, uri);
+    if (uid && uid[0]) pbw_str(&track, 2, uid);
+    pbw_str(&track, 6, queued ? "queue" : "context");
+    pbw_msg(player, field, &track);
+}
+
 /* PutStateRequest (connect.proto) for this device and what it plays. */
 static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_status *s)
 {
-    static uint8_t caps_buf[256], info_buf[1024], track_buf[128], options_buf[32],
-        player_buf[1024], device_buf[2048];
+    static uint8_t caps_buf[256], info_buf[1024], options_buf[32],
+        player_buf[3072], device_buf[4352];
     pbw caps = { caps_buf, 0, sizeof caps_buf, 0 };
     pbw_bool(&caps, 2, 1);                      /* can_be_player */
     pbw_bool(&caps, 5, 1);                      /* gaia_eq_connect_id */
@@ -360,11 +378,7 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
     const int64_t now = now_ms();
     pbw player = { player_buf, 0, sizeof player_buf, 0 };
     if (s->active && s->track_id[0]) {
-        char uri[48], url[128];
-        snprintf(uri, sizeof uri, "spotify:track:%s", s->track_id);
-        pbw track = { track_buf, 0, sizeof track_buf, 0 };
-        pbw_str(&track, 1, uri);
-        pbw_str(&track, 6, "context");
+        char url[128];
         pbw options = { options_buf, 0, sizeof options_buf, 0 };
         pbw_bool(&options, 1, s->shuffle);
         pbw_bool(&options, 2, s->repeat == 1);
@@ -376,13 +390,27 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
             snprintf(url, sizeof url, "context://%s", s->context_uri);
             pbw_str(&player, 3, url);
         }
-        pbw_msg(&player, 7, &track);
-        pbw_double(&player, 9, 1.0);            /* playback_speed */
+        if (s->has_context_index && s->context_index >= 0) {
+            uint8_t index_buf[24];
+            pbw index = { index_buf, 0, sizeof index_buf, 0 };
+            pbw_uint(&index, 2, (unsigned int)s->context_index);
+            pbw_msg(&player, 6, &index);
+        }
+        write_provided(&player, 7, s->track_id, s->track_uid, s->queued_current);
+        pbw_double(&player, 9, s->playing ? 1.0 : 0.0); /* playback_speed */
         pbw_uint(&player, 10, s->position_ms);  /* position_as_of_timestamp */
         pbw_uint(&player, 11, s->duration_ms);
         pbw_bool(&player, 12, 1);               /* is_playing (a track is loaded) */
         pbw_bool(&player, 13, !s->playing);     /* is_paused */
+        pbw_bool(&player, 14, s->buffering || !s->playing);
         pbw_msg(&player, 16, &options);
+        for (int i = 0; i < s->prev_count && i < CONNECT_NEIGHBORS; ++i)
+            write_provided(&player, 19, s->prev[i].id, NULL, s->prev[i].queued);
+        for (int i = 0; i < s->next_count && i < CONNECT_NEIGHBORS; ++i)
+            write_provided(&player, 20, s->next[i].id, NULL, s->next[i].queued);
+        char revision[16];
+        snprintf(revision, sizeof revision, "%u", s->queue_revision);
+        pbw_str(&player, 24, revision);
         pbw_uint(&player, 25, s->position_ms);
     }
     /* The Connect cluster tracks the session even before the first song.
@@ -412,10 +440,10 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
 
 /* Publishes the state; NEW_DEVICE once per connection, then
  * PLAYER_STATE_CHANGED. Returns the HTTP status. */
-static int put_state(int reason)
+static int put_state_snapshot(int reason, const connect_status *snapshot)
 {
-    static uint8_t body[4096], cluster[65536];
-    connect_status s = status_now;
+    static uint8_t body[5120], cluster[65536];
+    connect_status s = *snapshot;
     if (reason == 7) {
         /* BECAME_INACTIVE is not a standard player-state update: Spotify
          * exposes a separate endpoint and returns HTTP 204 on success.
@@ -476,26 +504,37 @@ static int put_state(int reason)
         sent_at_ms = now_ms();
         /* No credentials or song IDs: diagnose whether the Connect cluster
          * accepted active playback state after an incoming transfer. */
-        log_printf("CONNECT: state OK reason=%d active=%d playing=%d position=%u ms\n",
-                   reason, s.active, s.playing, s.position_ms);
+        log_printf("CONNECT: state OK reason=%d active=%d playing=%d buffering=%d position=%u ms prev=%d next=%d\n",
+                   reason, s.active, s.playing, s.buffering, s.position_ms,
+                   s.prev_count, s.next_count);
     } else {
         log_printf("CONNECT: state update HTTP %d\n", st);
     }
     return st;
 }
 
+static int put_state(int reason)
+{
+    connect_status snapshot = status_now;
+    return put_state_snapshot(reason, &snapshot);
+}
+
 /* True when the state changed enough for the apps to need an update. */
 static int status_changed(void)
 {
     const connect_status *a = &status_now, *b = &status_sent;
-    if (a->active != b->active || a->playing != b->playing || a->shuffle != b->shuffle ||
-        a->repeat != b->repeat || strcmp(a->track_id, b->track_id) ||
+    if (a->active != b->active || a->playing != b->playing ||
+        a->buffering != b->buffering || a->shuffle != b->shuffle ||
+        a->repeat != b->repeat || a->queue_revision != b->queue_revision ||
+        a->duration_ms != b->duration_ms || a->has_context_index != b->has_context_index ||
+        a->context_index != b->context_index || a->queued_current != b->queued_current ||
+        strcmp(a->track_uid, b->track_uid) || strcmp(a->track_id, b->track_id) ||
         strcmp(a->context_uri, b->context_uri))
         return 1;
     if (a->volume / 5 != b->volume / 5) return 1;
     /* A seek: the position moved away from where playing would put it. */
     long long expected = (long long)b->position_ms +
-                         (b->playing ? now_ms() - sent_at_ms : 0);
+                         (b->playing && !b->buffering ? now_ms() - sent_at_ms : 0);
     long long drift = (long long)a->position_ms - expected;
     return a->active && (drift > 3000 || drift < -3000);
 }
@@ -626,10 +665,232 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
     log_printf("CONNECT: playing %d songs from index %d at %d s\n", n, idx, position_ms / 1000);
 }
 
-/* TransferState (transfer_state.proto): options 1, playback 2, session 3. */
+/* BG-24: use a bounded window of real transfer/context tracks. The
+ * Dealer owns these scratch buffers; the UI owns play_tracks until it
+ * acknowledges CONNECT_PLAY. No allocation proportional to playlist size. */
+#define TRANSFER_WINDOW 64
+#define TRANSFER_BEFORE 8
+#define TRANSFER_EXPLICIT 32
+static spotify_track transfer_queue[TRANSFER_EXPLICIT];
+
+/* ContextTrack { uri=1, uid=2, gid=3 }. */
+static int read_context_track(const uint8_t *data, size_t len, spotify_track *out,
+                              char *uid, size_t uid_cap)
+{
+    char uri[64] = "", gid[64] = "";
+    pb_reader r;
+    pb_field f;
+    memset(out, 0, sizeof *out);
+    out->source_index = -1;
+    if (uid && uid_cap) uid[0] = '\0';
+    pb_init(&r, data, len);
+    while (pb_next(&r, &f) == 1) {
+        if (f.wire != 2) continue;
+        if (f.field == 1) copy_text(uri, sizeof uri, (const char *)f.data, f.len);
+        if (f.field == 2 && uid && uid_cap)
+            copy_text(uid, uid_cap, (const char *)f.data, f.len);
+        if (f.field == 3 && f.len == 16) gid_to_track_uri(f.data, gid);
+    }
+    if (!valid_track_uri(uri) && valid_track_uri(gid))
+        copy_text(uri, sizeof uri, gid, strlen(gid));
+    if (!valid_track_uri(uri)) return 0;
+    copy_text(out->id, sizeof out->id, uri + 14, 22);
+    return 1;
+}
+
+/* Context.pages(5) -> ContextPage.tracks(4). Keep at most eight
+ * predecessors and a small forward window. UID wins over a repeated URI.
+ * Do not claim a remote index for a partial embedded context page. */
+static int embedded_window(const uint8_t *data, size_t len, const char *id,
+                           const char *wanted_uid, int *current)
+{
+    int n = 0, matches = 0;
+    *current = -1;
+    if (!data || !len) return 0;
+    pb_reader r;
+    pb_field f;
+    pb_init(&r, data, len);
+    while (pb_next(&r, &f) == 1) {
+        if (f.field != 5 || f.wire != 2) continue;
+        pb_reader page;
+        pb_field item;
+        pb_init(&page, f.data, f.len);
+        while (pb_next(&page, &item) == 1) {
+            if (item.field != 4 || item.wire != 2) continue;
+            spotify_track t;
+            char uid[96];
+            if (!read_context_track(item.data, item.len, &t, uid, sizeof uid)) continue;
+            int match = !strcmp(t.id, id) &&
+                        (!wanted_uid[0] || !strcmp(uid, wanted_uid));
+            if (match) ++matches;
+            if (*current < 0 && match) {
+                *current = n;
+                play_tracks[n++] = t;
+            } else if (*current >= 0) {
+                if (n < TRANSFER_WINDOW) play_tracks[n++] = t;
+            } else {
+                if (n == TRANSFER_BEFORE) {
+                    memmove(play_tracks, play_tracks + 1,
+                            (TRANSFER_BEFORE - 1u) * sizeof play_tracks[0]);
+                    --n;
+                }
+                play_tracks[n++] = t;
+            }
+        }
+    }
+    if (matches != 1) { *current = -1; return 0; }
+    return n;
+}
+
+/* Queue.tracks(1) are user-queued songs, not the entire upcoming context.
+ * When is_playing_queue(2) is true, the first item is the current song.
+ * Only skip it when that identity agrees with Playback.current_track. */
+static int read_transfer_queue(const uint8_t *data, size_t len, const char *id,
+                               int *playing_queue, int *queue_current_known)
+{
+    *playing_queue = 0;
+    *queue_current_known = 0;
+    if (!data || !len) return 0;
+    pb_reader r;
+    pb_field f;
+    pb_init(&r, data, len);
+    while (pb_next(&r, &f) == 1)
+        if (f.field == 2 && f.wire == 0) *playing_queue = f.varint != 0;
+    int n = 0, ordinal = 0;
+    pb_init(&r, data, len);
+    while (pb_next(&r, &f) == 1 && n < TRANSFER_EXPLICIT) {
+        if (f.field != 1 || f.wire != 2) continue;
+        spotify_track t;
+        int first = ordinal++ == 0;
+        if (!read_context_track(f.data, f.len, &t, NULL, 0)) continue;
+        if (first && *playing_queue) {
+            if (strcmp(t.id, id)) return 0; /* inconsistent current identity */
+            *queue_current_known = 1;
+            continue;
+        }
+        transfer_queue[n++] = t;
+    }
+    if (*playing_queue && !*queue_current_known) return 0;
+    return n;
+}
+
+static void start_transfer_window(const char *context_uri, const char *track_uri,
+                                  const char *uid, const uint8_t *context_data,
+                                  size_t context_len, const uint8_t *queue_data,
+                                  size_t queue_len, int position_ms, int paused,
+                                  int shuffle, int repeat, int extrapolate)
+{
+    const char *id = track_uri + 14;
+    while (play_tracks_busy && !quit) sceKernelDelayThread(10000);
+    if (quit) return;
+    SceInt64 started = sceKernelGetSystemTimeWide();
+    int queued_now, queued_known;
+    int queued_count = read_transfer_queue(queue_data, queue_len, id,
+                                            &queued_now, &queued_known);
+    /* Publish a truthful loading state before potentially slow playlist I/O.
+     * This announces intent, not proof that Spotify handed over ownership. */
+    if (online && !status_now.active) {
+        connect_status loading;
+        memset(&loading, 0, sizeof loading);
+        loading.active = 1;
+        loading.playing = !paused;
+        loading.buffering = 1;
+        loading.queued_current = queued_known;
+        loading.position_ms = (unsigned int)position_ms;
+        loading.volume = status_now.volume;
+        loading.shuffle = shuffle >= 0 ? shuffle : status_now.shuffle;
+        loading.repeat = repeat >= 0 ? repeat : status_now.repeat;
+        copy_text(loading.track_id, sizeof loading.track_id, id, strlen(id));
+        copy_text(loading.track_uid, sizeof loading.track_uid, uid, strlen(uid));
+        copy_text(loading.context_uri, sizeof loading.context_uri, context_uri, strlen(context_uri));
+        for (int i = 0; i < queued_count && i < CONNECT_NEIGHBORS; ++i) {
+            copy_text(loading.next[i].id, sizeof loading.next[i].id,
+                      transfer_queue[i].id, strlen(transfer_queue[i].id));
+            loading.next[i].queued = 1;
+            ++loading.next_count;
+        }
+        copy_text(pending_track, sizeof pending_track, id, strlen(id));
+        pending_until_us = started + 15000000ll;
+        log_printf("CONNECT: publishing transfer loading state before context lookup\n");
+        put_state_snapshot(4, &loading);
+    }
+
+    int n = 0, idx = -1;
+    const char *source = "current-only";
+    /* Shuffled context order and a queued current track cannot safely be
+     * reconstructed from an unshuffled playlist. Use explicit queue only. */
+    if (!queued_now && shuffle == 0) {
+        n = embedded_window(context_data, context_len, id, uid, &idx);
+        if (n > 0) source = "embedded-uid-or-uri";
+        else if (!strncmp(context_uri, "spotify:playlist:", 17) &&
+                 strlen(context_uri + 17) == 22) {
+            n = spotify_sp_playlist_window(session->client_token, session->access_token,
+                                           context_uri + 17, id, play_tracks,
+                                           TRANSFER_WINDOW, TRANSFER_BEFORE, &idx);
+            if (n > 0 && idx >= 0) source = "playlist-paged-uri";
+        }
+    }
+    if (n <= 0 || idx < 0 || idx >= n) {
+        memset(&play_tracks[0], 0, sizeof play_tracks[0]);
+        copy_text(play_tracks[0].id, sizeof play_tracks[0].id, id, strlen(id));
+        play_tracks[0].source_index = -1;
+        idx = 0;
+        n = 1;
+    }
+    /* Insert the explicit queue immediately after the current track;
+     * repetitions are intentional and must not be de-duplicated. */
+    int insert = idx + 1;
+    if (queued_count > 0) {
+        memmove(play_tracks + insert + queued_count, play_tracks + insert,
+                (size_t)(n - insert) * sizeof play_tracks[0]);
+        memcpy(play_tracks + insert, transfer_queue,
+               (size_t)queued_count * sizeof play_tracks[0]);
+        n += queued_count;
+    }
+    for (int i = 0; i < n && !quit; i += SPOTIFY_DETAILS_BATCH) {
+        int batch = n - i < SPOTIFY_DETAILS_BATCH ? n - i : SPOTIFY_DETAILS_BATCH;
+        spotify_sp_track_details(session->client_token, session->access_token,
+                                 play_tracks + i, batch);
+    }
+    if (quit) return;
+    int64_t delay = (sceKernelGetSystemTimeWide() - started) / 1000;
+    if (extrapolate && !paused && position_ms > 0 && delay > 0 && delay <= 15000 &&
+        position_ms <= 2147483647 - delay) {
+        int64_t target = (int64_t)position_ms + delay;
+        if (!play_tracks[idx].duration_ms || target < play_tracks[idx].duration_ms)
+            position_ms = (int)target;
+    }
+    connect_command cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.type = CONNECT_PLAY;
+    cmd.is_transfer = 1;
+    cmd.preserve_order = 1;
+    cmd.tracks = play_tracks;
+    cmd.count = n;
+    cmd.index = idx;
+    cmd.position_ms = position_ms;
+    cmd.paused = paused;
+    cmd.shuffle = shuffle;
+    cmd.repeat = repeat;
+    cmd.explicit_first = queued_known ? idx : insert;
+    cmd.explicit_count = queued_count + queued_known;
+    copy_text(cmd.current_uid, sizeof cmd.current_uid, uid, strlen(uid));
+    copy_text(cmd.context_uri, sizeof cmd.context_uri, context_uri, strlen(context_uri));
+    if (pending_track[0])
+        pending_until_us = sceKernelGetSystemTimeWide() + 5000000ll;
+    play_tracks_busy = 1;
+    post(&cmd);
+    log_printf("CONNECT: transfer window source=%s count=%d current=%d explicit=%d shuffle=%d position=%d ms\n",
+               source, n, idx, queued_count, shuffle, position_ms);
+}
+
+/* TransferState (transfer_state.proto): options 1, playback 2, session 3, queue 4. */
 static void handle_transfer(const uint8_t *data, size_t len)
 {
     char context_uri[96] = "", track_uri[64] = "";
+    char current_uid[96] = "", session_uid[96] = "";
+    const uint8_t *context_data = NULL, *queue_data = NULL;
+    size_t context_len = 0, queue_len = 0;
     char gid_uri[64] = "", associated_uri[64] = "", associated_gid_uri[64] = "";
     int64_t timestamp = 0, position = 0, associated_position = 0;
     int has_playback = 0, has_timestamp = 0, has_position = 0;
@@ -677,6 +938,9 @@ static void handle_transfer(const uint8_t *data, size_t len)
                         if (t.wire != 2) continue;
                         if (t.field == 1 && t.len > 0)
                             copy_text(target_uri, 64, (const char *)t.data, t.len);
+                        if (t.field == 2 && g.field == 5)
+                            copy_text(current_uid, sizeof current_uid,
+                                      (const char *)t.data, t.len);
                         if (t.field == 3 && t.len == 16u)
                             gid_to_track_uri(t.data, target_gid);
                     }
@@ -687,11 +951,16 @@ static void handle_transfer(const uint8_t *data, size_t len)
                 }
             }
         } else if (f.field == 3) {      /* Session: context 2 { uri 1 } */
-            const uint8_t *ctx_msg, *uri;
-            size_t ctx_len, uri_len;
-            if (pb_find_bytes(f.data, f.len, 2, &ctx_msg, &ctx_len) == 0 &&
-                pb_find_bytes(ctx_msg, ctx_len, 1, &uri, &uri_len) == 0)
+            const uint8_t *uri, *uid;
+            size_t uri_len, uid_len;
+            if (pb_find_bytes(f.data, f.len, 2, &context_data, &context_len) == 0 &&
+                pb_find_bytes(context_data, context_len, 1, &uri, &uri_len) == 0)
                 copy_text(context_uri, sizeof context_uri, (const char *)uri, uri_len);
+            if (pb_find_bytes(f.data, f.len, 3, &uid, &uid_len) == 0)
+                copy_text(session_uid, sizeof session_uid, (const char *)uid, uid_len);
+        } else if (f.field == 4) {
+            queue_data = f.data;
+            queue_len = f.len;
         }
     }
     if (!valid_track_uri(track_uri) && valid_track_uri(gid_uri)) {
@@ -714,12 +983,13 @@ static void handle_transfer(const uint8_t *data, size_t len)
         log_printf("CONNECT: using associated position for matching current track (%d ms)\n",
                    (int)position);
     }
-    /* Only extrapolate a recent, sane sender timestamp. An incorrect PSP
-     * clock must not produce a negative or multi-hour seek. */
-    if (!paused && timestamp > 0 && position > 0) {
-        int64_t elapsed = now_ms() - timestamp;
-        if (elapsed >= 0 && elapsed < 15000) position += elapsed;
-    }
+    /* Keep raw position and clock delta distinct in the log. No absolute
+     * timestamps or session identifiers are needed for diagnosis. */
+    int64_t elapsed = has_timestamp && timestamp > 0 ? now_ms() - timestamp : -1;
+    int extrapolate = !paused && position > 0 && elapsed >= 0 && elapsed < 15000;
+    log_printf("CONNECT: transfer raw position=%d ms sender_age=%lld ms extrapolate=%d uid=%d\n",
+               (int)position, (long long)elapsed, extrapolate, current_uid[0] != 0);
+    if (extrapolate) position += elapsed;
     if (position < 0) position = 0;
     if (position > 2147483647ll) position = 2147483647ll;
     log_printf("CONNECT: transfer current song resolved; position=%d ms; %s\n",
@@ -736,9 +1006,13 @@ static void handle_transfer(const uint8_t *data, size_t len)
         if (online) put_state(4);
         return;
     }
-    /* -1 disables the old index-zero fallback for incoming transfers. */
-    start_context(context_uri, track_uri, -1, (int)position, paused,
-                  shuffle, repeat, 1);
+    /* Session UID is a context anchor, not the UID of a queued song.
+     * Prefer the UID attached to Playback.current_track. */
+    if (!current_uid[0] && session_uid[0] && !queue_len)
+        copy_text(current_uid, sizeof current_uid, session_uid, strlen(session_uid));
+    start_transfer_window(context_uri, track_uri, current_uid,
+                          context_data, context_len, queue_data, queue_len,
+                          (int)position, paused, shuffle, repeat, extrapolate);
 }
 
 static void handle_play(const char *json)
@@ -1106,8 +1380,20 @@ static void run_dealer(void)
             }
             last_ping = now;
         }
+        /* Do not overwrite the initial loading state with the UI's old
+         * inactive snapshot before the new command reaches the player. */
+        if (pending_track[0]) {
+            if (status_now.active && !strcmp(status_now.track_id, pending_track)) {
+                pending_track[0] = '\0';
+            } else if (now >= pending_until_us) {
+                pending_track[0] = '\0';
+                log_printf("CONNECT: transfer UI pending expired\n");
+                /* Force evaluation even if the UI stayed inactive. */
+                status_sent_seq = status_seq - 1u;
+            }
+        }
         /* Publish what the UI plays, at most twice a second. */
-        if (online && status_seq != status_sent_seq &&
+        if (!pending_track[0] && online && status_seq != status_sent_seq &&
             now >= next_state_attempt_us && now_ms() - sent_at_ms > 500) {
             unsigned int publishing_seq = status_seq;
             if (status_changed()) {
@@ -1182,6 +1468,8 @@ void connect_start(spotify_ctx *ctx, const char *name)
     status_sent_seq = 0;
     next_state_attempt_us = 0;
     state_retry_seconds = 0;
+    pending_track[0] = '\0';
+    pending_until_us = 0;
     memset(&status_sent, 0, sizeof status_sent);
     quit = 0;
     thread = sceKernelCreateThread("connect", connect_thread, 0x30, 0x10000, 0, NULL);

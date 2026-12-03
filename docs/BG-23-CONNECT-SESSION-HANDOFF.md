@@ -316,3 +316,7 @@ Do not claim ownership or position fixed by the HTTP patch.
 No need to repeat the entire user test for a mere transport change;
 verify new transport on next substantive Connect package. The startup
 black-screen/white-text splash backlog remains open (BG-22 audit §5).
+
+## BG-24 follow-up
+
+See [BG-24 Transfer Window and Player State](BG-24-TRANSFER-WINDOW.md). This is a staged architectural improvement, not a confirmed complete handoff fix. Startup splash backlog remains open.

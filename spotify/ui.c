@@ -115,8 +115,11 @@ static volatile int queue_len;
 static int queue_key = -2;          /* -1 Liked Songs, else a playlist index */
 static char queue_name[96];
 static char queue_uri[96];          /* Spotify context URI, for Spotify Connect */
+static int queue_preserve_order;
+static int queue_uid_index = -1;
+static char queue_current_uid[96];
 /* Where the next track starts, and whether paused (a Connect transfer). */
-static volatile int start_at_ms, start_paused;
+static volatile int start_at_ms, start_paused, initial_position_ms;
 
 static player_control control;
 static volatile int request_index = -1;
@@ -1316,7 +1319,7 @@ static void build_order(int first)
     order_len = n;
     ++queue_version;
     for (int i = 0; i < n; ++i) order[i] = i;
-    if (!prefs[PREF_SHUFFLE] || n < 2) return;
+    if (queue_preserve_order || !prefs[PREF_SHUFFLE] || n < 2) return;
     rng_state ^= (unsigned int)sceKernelGetSystemTimeLow();
     for (int i = n - 1; i > 0; --i) {
         int j = (int)(next_random() % (unsigned int)(i + 1));
@@ -1414,6 +1417,7 @@ static int player_thread(SceSize args, void *argp)
         control.paused = 0;
         control.position_ms = 0;
         control.fetched_pct = 0;
+        initial_position_ms = start_at_ms;
         control.seek_ms = start_at_ms > 0 ? start_at_ms : -1;
         control.paused = start_paused;
         start_at_ms = 0;
@@ -1458,11 +1462,14 @@ static void start_track(int queue_idx)
     control.stop = 1;           /* ends the current track, if any */
 }
 
-static void play_from(const spotify_track *tracks, int count, int idx, int key, const char *name,
-                      const char *uri)
+static void play_from_ordered(const spotify_track *tracks, int count, int idx, int key,
+                              const char *name, const char *uri, int preserve_order)
 {
     copy_text(queue_uri, sizeof queue_uri, uri);
     if (count <= 0 || idx < 0 || idx >= count) return;
+    queue_preserve_order = preserve_order;
+    queue_uid_index = -1;
+    queue_current_uid[0] = '\0';
     /* Queue this list unless it is already the queue. */
     if (queue_key != key || queue_len != count) {
         control.stop = 1;
@@ -1478,6 +1485,12 @@ static void play_from(const spotify_track *tracks, int count, int idx, int key, 
     build_order(idx);
     log_printf("UI: play request %d (list %d, %d tracks)\n", idx, key, queue_len);
     start_track(idx);
+}
+
+static void play_from(const spotify_track *tracks, int count, int idx, int key,
+                      const char *name, const char *uri)
+{
+    play_from_ordered(tracks, count, idx, key, name, uri, 0);
 }
 
 static void set_volume(int pct)
@@ -2317,13 +2330,24 @@ static void handle_connect(void)
         if (c.repeat >= 0) prefs[PREF_REPEAT] = c.repeat;
         start_at_ms = c.position_ms;
         start_paused = c.paused;
-        play_from(c.tracks, c.count, c.index, connect_key--, "Spotify Connect", c.context_uri);
+        play_from_ordered(c.tracks, c.count, c.index, connect_key--,
+                          "Spotify Connect", c.context_uri, c.preserve_order);
+        if (c.preserve_order) {
+            queue_uid_index = c.index;
+            copy_text(queue_current_uid, sizeof queue_current_uid, c.current_uid);
+            for (int i = 0; i < c.explicit_count; ++i) {
+                int q = c.explicit_first + i;
+                if (q >= 0 && q < queue_len) queued[q] = 1;
+            }
+            ++queue_version;
+        }
         connect_command_done();
         break;
     case CONNECT_PAUSE:
         control.paused = 1;
         break;
     case CONNECT_RELEASE:
+        request_index = -1;
         /* Stop the decoder and relinquish cluster ownership. Merely
          * pausing leaves is_active=1 and makes devices fight each other. */
         connect_playback_released = 1;
@@ -2345,6 +2369,7 @@ static void handle_connect(void)
         break;
     case CONNECT_SHUFFLE:
         prefs[PREF_SHUFFLE] = c.value != 0;
+        queue_preserve_order = 0; /* explicit new shuffle overrides transferred order */
         if (current_index >= 0) build_order(current_index);
         break;
     case CONNECT_REPEAT_CONTEXT:
@@ -2363,15 +2388,47 @@ static void report_connect(void)
 {
     connect_status s;
     memset(&s, 0, sizeof s);
-    const int idx = current_index;
-    s.active = !connect_playback_released &&
-               idx >= 0 && idx < queue_len && play_state != PS_IDLE;
+    const int requested = request_index;
+    const int pending = requested >= 0 && requested < queue_len;
+    const int idx = pending ? requested : current_index;
+    s.active = !connect_playback_released && idx >= 0 && idx < queue_len &&
+               (pending || (play_state != PS_IDLE && play_state != PS_ERROR));
     if (s.active) {
         copy_text(s.track_id, sizeof s.track_id, queue[idx].id);
         copy_text(s.context_uri, sizeof s.context_uri, queue_uri);
-        s.position_ms = control.position_ms;
+        s.buffering = pending || (play_state == PS_LOADING &&
+                                  (control.position_ms == 0 || control.seek_ms >= 0));
+        s.position_ms = pending ? (unsigned int)start_at_ms : control.position_ms;
+        if (!pending && s.buffering && s.position_ms == 0 && initial_position_ms > 0)
+            s.position_ms = (unsigned int)initial_position_ms;
         s.duration_ms = queue[idx].duration_ms;
-        s.playing = !control.paused;
+        s.playing = pending ? !start_paused : !control.paused;
+        s.queued_current = queued[idx] != 0;
+        if (queue_preserve_order && queue[idx].source_index >= 0) {
+            s.has_context_index = 1;
+            s.context_index = queue[idx].source_index;
+        }
+        if (idx == queue_uid_index)
+            copy_text(s.track_uid, sizeof s.track_uid, queue_current_uid);
+        s.queue_revision = queue_version;
+        int p = order_position(idx);
+        if (p >= 0) {
+            int first = p > CONNECT_NEIGHBORS ? p - CONNECT_NEIGHBORS : 0;
+            for (int i = first; i < p && s.prev_count < CONNECT_NEIGHBORS; ++i) {
+                int q = order[i];
+                if (q < 0 || q >= queue_len) continue;
+                connect_neighbor *t = &s.prev[s.prev_count++];
+                copy_text(t->id, sizeof t->id, queue[q].id);
+                t->queued = queued[q] != 0;
+            }
+            for (int i = p + 1; i < order_len && s.next_count < CONNECT_NEIGHBORS; ++i) {
+                int q = order[i];
+                if (q < 0 || q >= queue_len) continue;
+                connect_neighbor *t = &s.next[s.next_count++];
+                copy_text(t->id, sizeof t->id, queue[q].id);
+                t->queued = queued[q] != 0;
+            }
+        }
     }
     s.shuffle = prefs[PREF_SHUFFLE];
     s.repeat = prefs[PREF_REPEAT];
@@ -3023,6 +3080,7 @@ static int handle(const ui_event *e)
         break;
     case UI_EV_SHUFFLE:
         prefs[PREF_SHUFFLE] = !prefs[PREF_SHUFFLE];
+        queue_preserve_order = 0;
         if (current_index >= 0) build_order(current_index);
         save_settings();
         break;

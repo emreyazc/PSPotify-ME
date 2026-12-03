@@ -1,0 +1,26 @@
+# BG-24 — Transfer window and player state rework (04 December 2026)
+
+Status: source implementation, **not cross-compiled or hardware verified**.
+Build branch remains `feature/bg22-bidirectional-connect`. Includes previous HTTP 411/204 framing and state retry fixes.
+
+## Verified defect and implementation
+- Last hardware test confirmed exact transferred track outside 500 loaded entries; old code appended at slot 499 and lost actual successor.
+- Incoming TransferState now consumes Session.context pages and Playback.current_track UID, plus Queue.tracks. Known ordered entries are preserved; explicit queue entries are inserted after current, duplicates kept. When embedded pages cannot resolve the track in unshuffled playlist, playlist4 pagination uses from/length, validates ListItems.pos, scans up to 10 x 300 items and retains at most 64 context tracks around target (8 before). At most 32 explicit queue tracks. Current slot is local, source index separately retained when known. URI-only lookup cannot prove exact occurrence for duplicate tracks. When actual successors cannot be resolved, retain current and explicit queue only instead of pretending slot 499 is valid. No automatic page refill after window end in this package.
+- Shuffle seed replay and queued-current context resumption are not implemented; for shuffle or queued-current, known explicit items only. User-initiated shuffle can override preserved order. Unknown/unsupported contexts fall back to exact current track, not a guessed list.
+- State publisher now includes accurate loading/buffering, initial seek rather than transient zero, known UID, known context index, bounded prev/next neighbors (8 each), queue revision and queue/context providers. An inactive PSP sends initial loading intent before blocking metadata retrieval; no server ownership claim merely because a PUT returned HTTP 200. Dealer still resolves bounded context synchronously; separate worker and periodic refill remain future work.
+- Logs distinguish decoded transfer position and sender timestamp age from actual decoder seek; compensate short, sane transfer-load delay only for positive running position. No invented position.
+- Release clears pending UI request. Existing duplicate transfer suppression and server-authoritative release behavior retained; not a complete confirmed-ownership state machine.
+- Existing device ID and stored credentials are unchanged; playback decoder and GAME/USER PRX files unchanged.
+
+## References
+- [TransferState](https://github.com/librespot-org/librespot/blob/dev/protocol/proto/transfer_state.proto), [Session](https://github.com/librespot-org/librespot/blob/dev/protocol/proto/session.proto), [Queue](https://github.com/librespot-org/librespot/blob/dev/protocol/proto/queue.proto), [PlayerState](https://github.com/librespot-org/librespot/blob/dev/protocol/proto/player.proto), [Playlist4 ListItems](https://github.com/librespot-org/librespot/blob/dev/protocol/proto/playlist4_external.proto)
+- [librespot transfer handling](https://github.com/librespot-org/librespot/blob/dev/connect/src/state/transfer.rs)
+
+## Test on PSP
+Build EBOOT only using `tools/build_bg20_eboot.ps1`; backup-install with `tools/install_bg20_eboot.ps1`. One PC -> PSP transfer from a known unshuffled playlist of >500 tracks, current track beyond item 500 if convenient. Note actual PC position at selection and next track name. Verify:
+1. PC audio stops and picker acknowledges PSP (owner=1). No claim that BG-24 fixes ownership until verified.
+2. Source raw position, sender age and decoder seek; no restart on duplicate.
+3. `CONNECT: transfer window` source/count/current/explicit and published next count; normal EOF continues only if real next present.
+4. `CONNECT: inactive endpoint HTTP 204` if relinquished; no repeated 411.
+5. Local play and games unaffected. No GAME/USER PRX installation change.
+If owner remains other, preserve full filtered log and focus next on actual state/identity acceptance. The startup black debug screen and white text replacement remains tracked in BG-22 audit.
